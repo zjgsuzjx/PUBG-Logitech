@@ -183,7 +183,14 @@
         </size>
        </property>
        <property name="text">
-        <string>无</string>
+        <string>站</string>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <widget class="QPushButton" name="resetPoseButton">
+       <property name="text">
+        <string>重置为站姿</string>
        </property>
       </widget>
      </item>
@@ -217,7 +224,7 @@
           </sizepolicy>
          </property>
          <property name="text">
-          <string>无</string>
+          <string>1号</string>
          </property>
         </widget>
        </item>
@@ -226,64 +233,11 @@
     </layout>
    </item>
    <item>
-    <layout class="QHBoxLayout" name="horizontalLayout_blood">
-     <item>
-      <widget class="QCheckBox" name="checkBox_blood">
-       <property name="text">
-        <string>血雾开关</string>
-       </property>
-      </widget>
-     </item>
-     <item>
-      <widget class="QLabel" name="label_8">
-       <property name="text">
-        <string>XRate</string>
-       </property>
-      </widget>
-     </item>
-     <item>
-      <widget class="QLineEdit" name="lineEdit_xrate">
-       <property name="text">
-        <string>1.0</string>
-       </property>
-      </widget>
-     </item>
-     <item>
-      <widget class="QLabel" name="label_9">
-       <property name="text">
-        <string>YRate</string>
-       </property>
-      </widget>
-     </item>
-     <item>
-      <widget class="QLineEdit" name="lineEdit_yrate">
-       <property name="text">
-        <string>1.0</string>
-       </property>
-      </widget>
-     </item>
-     <item>
-      <widget class="QComboBox" name="comboBox_bloodcolor">
-       <item>
-        <property name="text">
-         <string>绿血</string>
-        </property>
-       </item>
-       <item>
-        <property name="text">
-         <string>红血</string>
-        </property>
-       </item>
-      </widget>
-     </item>
-     <item>
-      <widget class="QPushButton" name="pushButton">
-       <property name="text">
-        <string>应用血雾参数</string>
-       </property>
-      </widget>
-     </item>
-    </layout>
+    <widget class="QLabel" name="inputStatus">
+     <property name="text">
+      <string>自动识别未启用</string>
+     </property>
+    </widget>
    </item>
    <item>
     <layout class="QHBoxLayout" name="horizontalLayout_10">
@@ -307,11 +261,6 @@
        <item>
         <property name="text">
          <string>GDI抓屏</string>
-        </property>
-       </item>
-       <item>
-        <property name="text">
-         <string>DMA</string>
         </property>
        </item>
       </widget>
@@ -345,20 +294,6 @@
        <property name="orientation">
         <enum>Qt::Horizontal</enum>
        </property>
-      </widget>
-     </item>
-     <item>
-      <widget class="QComboBox" name="comboBox_adsmode">
-       <item>
-        <property name="text">
-         <string>HOLD</string>
-        </property>
-       </item>
-       <item>
-        <property name="text">
-         <string>CLICK</string>
-        </property>
-       </item>
       </widget>
      </item>
      <item>

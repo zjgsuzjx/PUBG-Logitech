@@ -4,28 +4,13 @@
 #include <QObject>
 #include <QString>
 #include <QList>
+#include <QMutex>
 #include <QMap>
 #include <QThread>
 #include <QImage>
+#include <QVector>
 #include "recognizeobject.h"
-#include "bloodrecognize.h"
-
-struct WeaponData
-{
-    char Name[32];
-    int Scope; // 倍镜 0 无 1 红点 2 全息 3 2倍 4 3倍 5 四倍 6 6倍
-    int A1; // 枪口 0 无 1 补偿 2 消焰 3 消音 4 制退
-    int A2; // 握把 0 无 1 垂直 2 三角 3 轻型 4 激光 5 拇指 6 半截
-    int A3; // 弹夹 0 无 1 快速 2 扩容 3 快扩
-    int A4; // 枪托 0 无 1 枪托 2 重型
-};
-
-struct RecognizerData
-{
-    int Index; // 当前武器位 0 未持武器 或 未在游戏 1 1号武器 2 2号武器
-    int Pose; // 姿态 0 未知 1 蹲 2  站 3 趴
-    struct WeaponData Data[2];
-};
+#include <atomic>
 
 class Recognizer : public QObject
 {
@@ -34,21 +19,6 @@ public:
 
     int screen_width;
     int screen_height;
-    int weapon1_x;
-    int weapon1_y;
-    int weapon1_width;
-    int weapon1_height;
-
-    int weapon2_x;
-    int weapon2_y;
-    int weapon2_width;
-    int weapon2_height;
-
-    int pose_x;
-    int pose_y;
-    int pose_width;
-    int pose_height;
-
     int bp1_x;
     int bp1_y;
     int bp2_x;
@@ -146,7 +116,7 @@ public:
     QImage w1_img;
     QImage w2_img;
 
-    int fps;
+    std::atomic<int> fps{16};
 
     QList<RecognizeObject> weapons;
     QList<RecognizeObject> scopes;
@@ -156,18 +126,14 @@ public:
     QList<RecognizeObject> poses;
     QList<RecognizeObject> bps;
 
-    bool isrunning;
+    std::atomic<bool> isrunning{false};
     QThread *pthread = NULL;
 
     bool needupdate;
     bool init_success;
 
-    int scope_mode = 0;
-
     QString luaCode;
 
-    BloodRecognize *bloodrecog = NULL;
-    bool blood_enable = false;
     static Recognizer* getInstance();
     ~Recognizer();
 
@@ -177,25 +143,19 @@ public:
 
     bool isBagOpen(cv::Mat &screen);
 
-    void poseRecognize(cv::Mat &screen);
-
-    bool isWeaponRed(cv::Mat &img);
-    bool isWeaponWhite(float r, float g, float b);
-    bool isWeaponActivated(float r, float g, float b);
-    void weaponRecognize(cv::Mat &screen);
-    int weaponChoose(cv::Mat &screen);
     int weaponNameRecognize(cv::Mat &screen, int x, int y, int width, int height);
-    void scopeRecognize(cv::Mat &screen);
-    void attachRecognize(cv::Mat &screen);
+    void scopeRecognize(cv::Mat &screen, bool updateSlot1, bool updateSlot2);
+    void attachRecognize(cv::Mat &screen, bool updateSlot1, bool updateSlot2);
 
-    void saveLua();
+    bool saveLua();
     void printLua();
 
-    void doRecognize(cv::Mat &screen);
-
-    void setScopeMode(int mode);
+    bool doRecognize(cv::Mat &screen);
+    void requestPoseReset();
+    void postGameKey(unsigned virtualKey, bool released);
 
 signals:
+    void inputStatusChanged(const QString &status);
     void updateView(const QImage &w1, int w1scope, int w1a1, int w1a2, int w1a4,
                     const QImage &w2, int w2scope, int w2a1, int w2a2, int w2a4,
                     int pos, int currentw);
@@ -206,6 +166,41 @@ public slots:
 private:
     explicit Recognizer(QObject *parent = nullptr);
 
+    enum Pose { Crouching = 1, Standing = 2, Prone = 3 };
+    enum GameKey : unsigned {
+        InventoryKey = 1 << 0,
+        EscapeKey = 1 << 1,
+        CrouchKey = 1 << 2,
+        ProneKey = 1 << 3,
+        FirstWeaponKey = 1 << 4,
+        SecondWeaponKey = 1 << 5,
+        AltKey = 1 << 6,
+        ShiftKey = 1 << 7
+    };
+
+    struct GamePress {
+        quintptr window;
+        unsigned key;
+    };
+
+    void setInputStatus(const QString &status);
+    void applyGameKeys(unsigned pressed, qint64 now);
+    void stopInventoryScan();
+    void clearInventoryConfirmation();
+    void selectWeapon(int slot);
+    void syncActiveWeapon();
+    void setPose(Pose pose);
+    void publishState();
+
+    std::atomic<bool> resetPoseRequested{false};
+    QMutex pressesMutex;
+    QVector<GamePress> gamePresses;
+    unsigned heldGameKeys = 0;
+    QString inputStatus;
+    qint64 inventoryDeadline = 0;
+    qint64 nextCapture = 0;
+    int previousInventoryWeapon1 = -1;
+    int previousInventoryWeapon2 = -1;
 };
 
 #endif // RECOGNIZER_H

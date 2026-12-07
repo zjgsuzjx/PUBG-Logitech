@@ -10,41 +10,75 @@
 #include <QJsonValue>
 #include <QMessageBox>
 #include "utils.h"
-#include "bloodrecognize.h"
 #include "dxgicapture.h"
+#include <windows.h>
+
+namespace {
+LRESULT CALLBACK keyboardWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
+{
+    if (message == WM_NCCREATE) {
+        const auto *create = reinterpret_cast<const CREATESTRUCTW *>(lParam);
+        SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+    } else if (message == WM_INPUT) {
+        auto *recog = reinterpret_cast<Recognizer *>(GetWindowLongPtrW(window, GWLP_USERDATA));
+        RAWINPUT input = {};
+        UINT size = sizeof(input);
+        const UINT bytes = GetRawInputData(reinterpret_cast<HRAWINPUT>(lParam), RID_INPUT,
+                                           &input, &size, sizeof(RAWINPUTHEADER));
+        if (recog && bytes != UINT(-1) && input.header.dwType == RIM_TYPEKEYBOARD)
+            recog->postGameKey(input.data.keyboard.VKey, input.data.keyboard.Flags & RI_KEY_BREAK);
+    }
+    return DefWindowProcW(window, message, wParam, lParam);
+}
+
+HWND startKeyboardInput(Recognizer *receiver)
+{
+    static constexpr wchar_t windowClass[] = L"PubgLogiKeyboardInput";
+    const HINSTANCE module = GetModuleHandleW(nullptr);
+    static const ATOM windowClassId = [module] {
+        WNDCLASSW definition = {};
+        definition.hInstance = module;
+        definition.lpszClassName = windowClass;
+        definition.lpfnWndProc = keyboardWindowProc;
+        return RegisterClassW(&definition);
+    }();
+    if (!windowClassId) {
+        SetLastError(ERROR_CANNOT_FIND_WND_CLASS);
+        return nullptr;
+    }
+
+    const HWND window = CreateWindowExW(0, windowClass, L"", 0, 0, 0, 0, 0,
+                                       HWND_MESSAGE, nullptr, module, receiver);
+    if (!window)
+        return nullptr;
+
+    // Generic Desktop / Keyboard. Keep the game's normal keyboard messages enabled.
+    const RAWINPUTDEVICE keyboard = {0x01, 0x06, RIDEV_INPUTSINK, window};
+    if (!RegisterRawInputDevices(&keyboard, 1, sizeof(keyboard))) {
+        const DWORD error = GetLastError();
+        DestroyWindow(window);
+        SetLastError(error);
+        return nullptr;
+    }
+    return window;
+}
+
+void stopKeyboardInput(quintptr handle)
+{
+    if (handle) {
+        const RAWINPUTDEVICE keyboard = {0x01, 0x06, RIDEV_REMOVE, nullptr};
+        RegisterRawInputDevices(&keyboard, 1, sizeof(keyboard));
+        DestroyWindow(reinterpret_cast<HWND>(handle));
+    }
+}
+}
 
 RecognizeView::RecognizeView(QWidget *parent) :
     QWidget(parent),
     ui(new Ui::RecognizeView)
 {
     ui->setupUi(this);
-    for (int i = 0; i < this->ui->horizontalLayout_blood->count(); ++i) {
-        QWidgetItem *item = (QWidgetItem*)(this->ui->horizontalLayout_blood->itemAt(i));
-        if (item) {
-            QWidget *widget = item->widget();
-            if (widget) {
-                widget->hide();
-            }
-        }
-    }
-
-    QDoubleValidator *dvalid = new QDoubleValidator(0.0, 100.0, 10, this);
-    this->ui->lineEdit_xrate->setValidator(dvalid);
-    this->ui->lineEdit_yrate->setValidator(dvalid);
-
     this->recog = Recognizer::getInstance();
-
-//    cv::Mat m = cv::imread("F:\\python\\pubg\\error.png");
-//    cv::cvtColor(m, m, cv::COLOR_BGR2BGRA);
-//    qDebug() << "choose " << this->recog->weaponChoose(m);
-//    m = CVUtils::cropMat(m, 1360, 94, 81, 31;)
-//    CVUtils::to_black_white_above200(m ,false);
-//    cv::Mat gun = cv::imread("F:\\python\\pubg\\gunname\\m416.png");
-//    QString h1 = CVUtils::pHash(m);
-//    QString h2 = CVUtils::pHash(gun);
-//    qDebug() << CVUtils::HammingDistance(h1, h2);
-//    recog->attachRecognize(m);
-//    recog->printLua();
 
     this->loadJson();
 
@@ -53,6 +87,8 @@ RecognizeView::RecognizeView(QWidget *parent) :
         this->ui->checkBox_enable->setDisabled(true);
         this->ui->checkBox_enable->setText("初始化失败");
         this->ui->fpsSlider->setDisabled(true);
+        this->ui->resetPoseButton->setDisabled(true);
+        this->ui->inputStatus->setText(tr("识别初始化失败"));
     } else {
         connect(this->recog,
                 SIGNAL(updateView(const QImage &, int, int, int, int,
@@ -63,6 +99,10 @@ RecognizeView::RecognizeView(QWidget *parent) :
                                 const QImage &, int, int, int, int,
                                 int, int)),
                 Qt::QueuedConnection);
+        connect(this->recog, &Recognizer::inputStatusChanged, this, [this](const QString &status) {
+            if (this->ui->checkBox_enable->isChecked())
+                this->ui->inputStatus->setText(status);
+        }, Qt::QueuedConnection);
         this->recog->saveLua();
     }
 
@@ -70,113 +110,58 @@ RecognizeView::RecognizeView(QWidget *parent) :
 
 RecognizeView::~RecognizeView()
 {
+    stopKeyboardInput(this->keyboardWindow);
+    this->recog->stop();
     this->saveJson();
     delete ui;
-    this->recog->stop();
     // delete this->recog;
 }
 
 void RecognizeView::loadJson()
 {
-    double xrate = 1.0;
-    double yrate = 1.0;
-    int color = 0;
+    QFile file(QApplication::applicationDirPath() + "/resource/recognizer.json");
+    if (file.open(QIODevice::ReadOnly | QIODevice::Text))
+        this->config = QJsonDocument::fromJson(file.readAll()).object();
 
-    QString pwd = QApplication::applicationDirPath();
-    QString resolution_file_path =  "/resource/recognizer.json";
-    QFile jsonf(pwd + resolution_file_path);
-    if(jsonf.open(QIODevice::ReadOnly | QIODevice::Text)) {
-        QString jsonstr = jsonf.readAll();
-        jsonf.close();
-        QJsonParseError err;
-        QJsonDocument document = QJsonDocument::fromJson(jsonstr.toUtf8(), &err);
-        if(err.error == QJsonParseError::NoError) {
-            QJsonObject jsonObj = document.object();
-
-            if(jsonObj.contains("xrate")) {
-                QJsonValue v = jsonObj.value("xrate");
-                if(v.isDouble()) {
-                    xrate = v.toDouble(1.0);
-                }
-            }
-            if(jsonObj.contains("yrate")) {
-                QJsonValue v = jsonObj.value("yrate");
-                if(v.isDouble())
-                {
-                    yrate = v.toDouble(0.0);
-                }
-            }
-
-            if(jsonObj.contains("bloodcolor")) {
-                QJsonValue v = jsonObj.value("bloodcolor");
-                color = v.toInt(0);
-            }
-
-            if(jsonObj.contains("scopemode")) {
-                QJsonValue v = jsonObj.value("scopemode");
-                this->ui->comboBox_adsmode->setCurrentIndex(v.toInt(0));
-            }
-
-            if(jsonObj.contains("rate")) {
-                QJsonValue v = jsonObj.value("rate");
-                int rate = v.toInt(16);
-                this->ui->fpsSlider->setValue(rate);
-                this->ui->label_fps->setText(QString::number(rate)+"fps");
-            }
-
-            if(jsonObj.contains("capturemode")) {
-                QJsonValue v = jsonObj.value("capturemode");
-                this->ui->comboBox_capturemode->setCurrentIndex(v.toInt(0));
-            }
-        }
-
-    }
-
-    this->ui->lineEdit_xrate->setText(QString::number(xrate));
-    this->ui->lineEdit_yrate->setText(QString::number(yrate));
-    this->ui->comboBox_bloodcolor->setCurrentIndex(color);
-
-    if(this->recog->init_success) {
-        this->recog->bloodrecog->setBloodColor(color);
-        this->recog->bloodrecog->setRate(xrate, yrate);
-    }
+    this->ui->comboBox_capturemode->setCurrentIndex(this->config.value("capturemode").toInt(0));
+    this->ui->fpsSlider->setValue(this->config.value("rate").toInt(16));
 }
 
 void RecognizeView::saveJson()
 {
-    QJsonObject jobj;
+    this->config.insert("rate", this->ui->fpsSlider->value());
+    this->config.insert("capturemode", this->ui->comboBox_capturemode->currentIndex());
 
-    jobj.insert("xrate", QJsonValue(this->ui->lineEdit_xrate->text().toDouble()));
-    jobj.insert("yrate", QJsonValue(this->ui->lineEdit_yrate->text().toDouble()));
-    jobj.insert("bloodcolor", QJsonValue(this->ui->comboBox_bloodcolor->currentIndex()));
-    jobj.insert("scopemode", QJsonValue(this->ui->comboBox_adsmode->currentIndex()));
-    jobj.insert("rate", QJsonValue(this->ui->fpsSlider->value()));
-    jobj.insert("capturemode", QJsonValue(this->ui->comboBox_capturemode->currentIndex()));
-    QJsonDocument doc;
-    doc.setObject(jobj);
-
-    QFile jsonf(QApplication::applicationDirPath() + "/resource/recognizer.json");
-    if(jsonf.open(QIODevice::WriteOnly | QIODevice::Text)) {
-        jsonf.write(doc.toJson());
-        jsonf.close();
-    }
+    QFile file(QApplication::applicationDirPath() + "/resource/recognizer.json");
+    if (file.open(QIODevice::WriteOnly | QIODevice::Text))
+        file.write(QJsonDocument(this->config).toJson());
 }
 
 void RecognizeView::on_checkBox_enable_clicked(bool checked)
 {
-    if(!checked) {
-        this->ui->fpsSlider->setDisabled(true);
-        if(this->recog && this->recog->init_success) {
-            this->recog->stop();
+    if (checked) {
+        this->keyboardWindow = reinterpret_cast<quintptr>(startKeyboardInput(this->recog));
+        if (!this->keyboardWindow) {
+            const DWORD error = GetLastError();
+            this->ui->checkBox_enable->setChecked(false);
+            this->ui->inputStatus->setText(tr("无法接收键盘事件，Windows 错误 %1").arg(error));
+            return;
         }
+        this->ui->inputStatus->setText(tr("等待 PUBG 切到前台"));
+        this->recog->start();
     } else {
-        this->ui->fpsSlider->setDisabled(false);
-        if(this->recog && this->recog->init_success) {
-            this->recog->start();
-        }
+        stopKeyboardInput(this->keyboardWindow);
+        this->keyboardWindow = 0;
+        this->recog->stop();
+        this->ui->inputStatus->setText(tr("自动识别未启用"));
     }
+    this->ui->comboBox_capturemode->setEnabled(!checked);
 }
 
+void RecognizeView::on_resetPoseButton_clicked()
+{
+    this->recog->requestPoseReset();
+}
 
 void RecognizeView::on_fpsSlider_valueChanged(int value)
 {
@@ -376,31 +361,6 @@ void RecognizeView::on_checkBox_top_clicked(bool checked)
             MainWindow::win->show();
         }
     }
-}
-
-
-void RecognizeView::on_comboBox_adsmode_currentIndexChanged(int)
-{
-    if(this->ui->comboBox_adsmode->currentText()=="HOLD") {
-        Recognizer::getInstance()->setScopeMode(0);
-    } else
-        Recognizer::getInstance()->setScopeMode(1);
-}
-
-
-void RecognizeView::on_checkBox_blood_clicked(bool checked)
-{
-    this->recog->blood_enable = checked;
-}
-
-
-void RecognizeView::on_pushButton_clicked()
-{
-    float xrate = this->ui->lineEdit_xrate->text().toFloat();
-    float yrate = this->ui->lineEdit_yrate->text().toFloat();
-    int color = this->ui->comboBox_bloodcolor->currentIndex();
-    this->recog->bloodrecog->setBloodColor(color);
-    this->recog->bloodrecog->setRate(xrate, yrate);
 }
 
 

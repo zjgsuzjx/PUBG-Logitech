@@ -8,15 +8,12 @@
 #include <QJsonParseError>
 #include <QJsonArray>
 #include <QApplication>
-#include <QDateTime>
+#include <QElapsedTimer>
+#include <QSaveFile>
+#include <QDebug>
 #include <QMessageBox>
+#include <QMutexLocker>
 #include <windows.h>
-#include <QApplication>
-
-extern "C" {
-    __declspec(dllexport) struct RecognizerData RecogData;
-    __declspec(dllexport) int RecogFPS = 10;
-}
 
 Recognizer::Recognizer(QObject *parent) : QObject(parent)
 {
@@ -25,14 +22,12 @@ Recognizer::Recognizer(QObject *parent) : QObject(parent)
 
     QString pwd = QApplication::applicationDirPath();
 
-    HWND hwnd = GetDesktopWindow();
-    cv::Mat screen = CVUtils::screenShotGDI(hwnd);
-    int width = screen.cols;
-    int height = screen.rows;
+    RECT desktop = {};
+    GetWindowRect(GetDesktopWindow(), &desktop);
+    const int width = desktop.right;
+    const int height = desktop.bottom;
     this->screen_width = width;
     this->screen_height = height;
-//    width = 3440;
-//    height = 1440;
     QString resource_path = "/resource/%1_%2";
     resource_path = pwd + resource_path.arg(width).arg(height);
     QDir resource_dir(resource_path);
@@ -65,62 +60,6 @@ Recognizer::Recognizer(QObject *parent) : QObject(parent)
     }
 
     QJsonObject jsonObj = document.object();
-
-    if(jsonObj.contains("weapon2")) {
-        QJsonValue v = jsonObj.value("weapon2");
-        if(v.isArray()) {
-            QJsonArray arr = v.toArray();
-            if(arr.size() < 4) return;
-            this->weapon2_x = arr.at(0).toInt(0);
-            this->weapon2_y = arr.at(1).toInt(0);
-            this->weapon2_width = arr.at(2).toInt(0);
-            this->weapon2_height = arr.at(3).toInt(0);
-        } else {
-            qWarning() << "weapon2 is not array!";
-            return;
-        }
-    } else {
-        qWarning() << "Json has no key: weapon2";
-        return;
-    }
-
-    if(jsonObj.contains("weapon1")) {
-        QJsonValue v = jsonObj.value("weapon1");
-        if(v.isArray()) {
-            QJsonArray arr = v.toArray();
-            if(arr.size() < 4) return;
-            this->weapon1_x = arr.at(0).toInt(0);
-            this->weapon1_y = arr.at(1).toInt(0);
-            this->weapon1_width = arr.at(2).toInt(0);
-            this->weapon1_height = arr.at(3).toInt(0);
-        } else {
-            qWarning() << "weapon1 is not array!";
-            return;
-        }
-    } else {
-        qWarning() << "Json has no key: weapon1";
-        return;
-    }
-
-
-    if(jsonObj.contains("pose")) {
-        QJsonValue v = jsonObj.value("pose");
-        if(v.isArray()) {
-            QJsonArray arr = v.toArray();
-            if(arr.size() < 4) return;
-            this->pose_x = arr.at(0).toInt(0);
-            this->pose_y = arr.at(1).toInt(0);
-            this->pose_width = arr.at(2).toInt(0);
-            this->pose_height = arr.at(3).toInt(0);
-        } else {
-            qWarning() << "pose is not array";
-            return;
-        }
-    } else {
-        qWarning() << "Json has no key: pose";
-        return;
-    }
-
 
     if(jsonObj.contains("bp1")) {
         QJsonValue v = jsonObj.value("bp1");
@@ -299,16 +238,18 @@ Recognizer::Recognizer(QObject *parent) : QObject(parent)
     this->w1scope = 0;
     this->w1a1 = 0; // no a1
     this->w1a2 = 0; // no a2
+    this->w1a4 = 0;
 
     this->weapon2 = "none";
     this->w2scope = 0;
     this->w2a1 = 0; // no a1
     this->w2a2 = 0; // no a2
+    this->w2a4 = 0;
 
 
     ///////////////////////
     this->rweapon = "none";
-    this->rpose = 1; // 默认蹲姿
+    this->rpose = Standing;
     this->rx = 0;
     this->ry = 0;
     this->rscope = 0;
@@ -516,8 +457,6 @@ Recognizer::Recognizer(QObject *parent) : QObject(parent)
         f.close();
     }
 
-    this->isrunning = false;
-    this->bloodrecog = new BloodRecognize(0);
     this->init_success = true;
 }
 
@@ -530,46 +469,47 @@ Recognizer *Recognizer::getInstance()
 Recognizer::~Recognizer()
 {
     this->stop();
-    if(this->pthread) {
-        if(this->pthread->isRunning()) {
-            this->pthread->quit();
-            this->pthread->wait();
-        }
-        disconnect(this->pthread, SIGNAL(started()), this, SLOT(recognizeLoop()));
-        delete this->pthread;
-        this->pthread = NULL;
-    }
-    delete bloodrecog;
+    delete this->pthread;
 }
 
 void Recognizer::start()
 {
-    if(this->pthread && this->isrunning)
+    if (this->isrunning.exchange(true))
         return;
 
-    if(this->pthread == NULL) {
+    this->heldGameKeys = 0;
+    if (!this->pthread) {
         this->pthread = new QThread();
         this->moveToThread(this->pthread);
-        connect(this->pthread, SIGNAL(started()), this, SLOT(recognizeLoop()));
+        connect(this->pthread, &QThread::started, this, &Recognizer::recognizeLoop);
     }
-    this->isrunning = true;
     this->pthread->start();
 }
 
 void Recognizer::stop()
 {
-    if(this->pthread && this->isrunning) {
-        this->isrunning = false;
-        this->pthread->wait(10);
-        this->pthread->quit();
-    }
-}
+    if (!this->isrunning.exchange(false))
+        return;
 
+    this->pthread->quit();
+    this->pthread->wait();
+    this->gamePresses.clear();
+}
 
 void Recognizer::setFPS(int fps)
 {
     this->fps = fps;
-    RecogFPS = fps;
+}
+
+void Recognizer::requestPoseReset()
+{
+    if (this->isrunning) {
+        this->resetPoseRequested = true;
+    } else {
+        this->resetPoseRequested = false;
+        this->setPose(Standing);
+        this->publishState();
+    }
 }
 
 bool Recognizer::isBagOpen(cv::Mat &screen)
@@ -589,222 +529,6 @@ bool Recognizer::isBagOpen(cv::Mat &screen)
         this->bag2 = d2 < 6;
     }
     return this->bag1 || this->bag2;
-}
-
-void Recognizer::poseRecognize(cv::Mat &screen)
-{
-    cv::Mat pose = CVUtils::cropMat(screen, this->pose_x, this->pose_y, this->pose_width, this->pose_height);
-
-    CVUtils::to_black_white_pose(pose, false);
-
-    QString hash = CVUtils::pHash(pose);
-    int len = this->poses.size();
-    for (int i = 0; i < len; i++)
-    {
-        if(CVUtils::HammingDistance(this->poses.at(i).phash, hash) < 15) {
-            int id = this->poses.at(i).id;
-            // 长按开镜不能返回0
-            if(!this->scope_mode && !id) continue;
-
-            if(this->rpose != id) {
-                this->rpose = id;
-                this->needupdate = true;
-            }
-            return;
-        }
-    }
-
-    // 单击开镜
-    if(this->scope_mode) {
-        if(this->rpose != 0) {
-            this->rpose = 0;
-            this->needupdate = true;
-        }
-    } else {
-        // 长按开镜
-        if(this->rscope != 1 && this->rpose != 1) {
-            this->rpose = 1;
-            this->needupdate = true;
-        }
-    }
-}
-
-// deprecated
-bool Recognizer::isWeaponRed(cv::Mat &img)
-{
-    int sum = 0;
-    for (int row = 0; row < img.rows; row++) {
-        uchar* ptr = img.ptr<uchar>(row);
-        for (int col = 0; col < img.cols*BPIX; col+=BPIX) {
-            uchar b = ptr[col+0];
-            uchar g = ptr[col+1];
-            uchar r = ptr[col+2];
-            if(r > 175 && g < 50 && b < 50) {
-                ptr[col+0] = ptr[col+1] = ptr[col+2] = 255;
-                sum++;
-            } else {
-                ptr[col+0] = ptr[col+1] = ptr[col+2] = 0;
-            }
-        }
-    }
-    return sum >= 100;
-}
-
-// deprecated
-bool Recognizer::isWeaponWhite(float r, float g, float b)
-{
-    return (abs(r-g) <= 20 && abs(r-b) <= 20 && abs(g-b) <= 20 && (r + g + b) / 3 > 150.0);
-}
-
-// deprecated
-bool Recognizer::isWeaponActivated(float r, float g, float b)
-{
-    return (r+g+b) / 3 >= 215.0;
-}
-
-// deprecated
-void Recognizer::weaponRecognize(cv::Mat &screen)
-{
-
-    cv::Mat w1 = CVUtils::cropMat(screen, this->weapon1_x, this->weapon1_y, this->weapon1_width, this->weapon1_height);
-    cv::Mat w2 = CVUtils::cropMat(screen, this->weapon2_x, this->weapon2_y, this->weapon2_width, this->weapon2_height);
-
-    CVUtils::to_black_white_avg(w1, false);
-    CVUtils::to_black_white_avg(w2, false);
-
-    QString hash1 = CVUtils::pHashN(w1, 16);
-    QString hash2 = CVUtils::pHashN(w2, 16);
-
-    bool b1 = false;
-    bool b2 = false;
-
-    int d1 = 80;
-    int d2 = 80;
-
-    int len = this->weapons.size();
-    for(int i=0; i<len; i++) {
-        QString phash = this->weapons.at(i).phash;
-        int d = CVUtils::HammingDistance(phash, hash1);
-        // qDebug() << this->weapons.at(i).name << d;
-        if(d < d1) {
-            this->weapon1 = this->weapons.at(i).name;
-            b1 = true;
-            d1 = d;
-        }
-        d = CVUtils::HammingDistance(phash, hash2);
-        if(d < d2) {
-            this->weapon2 = this->weapons.at(i).name;
-            b2 = true;
-            d2 = d;
-        }
-       // if(b1 && b2) break;
-    }
-
-    if(b1 && !b2) {
-        this->currentweapon = 1;
-    } else if(b2 && !b1) {
-        this->currentweapon = 2;
-    } else if(b1 && b2) {
-        if(d1 < d2) {
-            this->currentweapon = 1;
-        } else {
-            this->currentweapon = 2;
-        }
-    } else {
-        if(this->scope_mode && this->rweapon != "none") {
-            this->rweapon = "none";
-            this->needupdate = true;
-        }
-    }
-    if (this->currentweapon == 1) {
-        if(this->rweapon != this->weapon1) {
-            this->rweapon = this->weapon1;
-            this->needupdate = true;
-        }
-        if(this->rscope != this->w1scope) {
-            this->rscope = this->w1scope;
-            this->needupdate = true;
-        }
-        if(this->rattachment1 != this->w1a1) {
-            this->rattachment1 = this->w1a1;
-            this->needupdate = true;
-        }
-        if(this->rattachment2 != this->w1a2) {
-            this->rattachment2 = this->w1a2;
-            this->needupdate = true;
-        }
-        if(this->rattachment4 != this->w1a4) {
-            this->rattachment4 = this->w1a4;
-            this->needupdate = true;
-        }
-    } else {
-        if(this->rweapon != this->weapon2)
-        {
-            this->rweapon = this->weapon2;
-            this->needupdate = true;
-        }
-        if(this->rscope != this->w2scope)
-        {
-            this->rscope = this->w2scope;
-            this->needupdate = true;
-        }
-        if(this->rattachment1 != this->w2a1)
-        {
-            this->rattachment1 = this->w2a1;
-            this->needupdate = true;
-        }
-        if(this->rattachment2 != this->w2a2)
-        {
-            this->rattachment2 = this->w2a2;
-            this->needupdate = true;
-        }
-        if(this->rattachment4 != this->w2a4)
-        {
-            this->rattachment4 = this->w2a4;
-            this->needupdate = true;
-        }
-    }
-}
-
-int Recognizer::weaponChoose(cv::Mat &screen)
-{
-
-    cv::Mat w1 = CVUtils::cropMat(screen, this->weapon1_x, this->weapon1_y, this->weapon1_width, this->weapon1_height);
-    cv::Mat w2 = CVUtils::cropMat(screen, this->weapon2_x, this->weapon2_y, this->weapon2_width, this->weapon2_height);
-
-    CVUtils::to_black_white_avg(w1, false);
-    CVUtils::to_black_white_avg(w2, false);
-
-    int n1 = 0;
-    int n2 = 0;
-
-    for (int row = 0; row < w1.rows; row++) {
-        uchar* ptr = w1.ptr<uchar>(row);
-        for (int col = 0; col < w1.cols*BPIX; col+=BPIX) {
-            int b = ptr[col+0];
-            int g = ptr[col+1];
-            int r = ptr[col+2];
-            if (b == 255 && g == 255 && r == 255)
-                n1++;
-        }
-    }
-
-    for (int row = 0; row < w2.rows; row++) {
-        uchar* ptr = w2.ptr<uchar>(row);
-        for (int col = 0; col < w2.cols*BPIX; col+=BPIX) {
-            int b = ptr[col+0];
-            int g = ptr[col+1];
-            int r = ptr[col+2];
-            if (b == 255 && g == 255 && r == 255)
-                n2++;
-        }
-    }
-    if (n1 > n2 && n1 - n2 > 100)
-        return 1;
-    else if(n1 < n2 && n2 - n1 > 100)
-        return 2;
-    else
-        return 0;
 }
 
 int Recognizer::weaponNameRecognize(cv::Mat &screen, int x, int y, int width, int height)
@@ -832,7 +556,7 @@ int Recognizer::weaponNameRecognize(cv::Mat &screen, int x, int y, int width, in
     return windex;
 }
 
-void Recognizer::scopeRecognize(cv::Mat &screen)
+void Recognizer::scopeRecognize(cv::Mat &screen, bool updateSlot1, bool updateSlot2)
 {
     cv::Mat w1scope = CVUtils::cropMat(screen, this->w1scope_x, this->w1scope_y, this->w1scope_width, this->w1scope_height);
     cv::Mat w2scope = CVUtils::cropMat(screen, this->w2scope_x, this->w2scope_y, this->w2scope_width, this->w2scope_height);
@@ -845,9 +569,6 @@ void Recognizer::scopeRecognize(cv::Mat &screen)
 
     int len = this->scopes.size();
 
-    bool b1 = false;
-    bool b2 = false;
-
     int d1 = 20;
     int d2 = 20;
 
@@ -855,37 +576,21 @@ void Recognizer::scopeRecognize(cv::Mat &screen)
         int d;
 
         d = CVUtils::HammingDistance(hash1, this->scopes.at(i).phash);
-        if(d < 15 && d <= d1) {
-            b1 = true;
+        if(updateSlot1 && d < 15 && d <= d1) {
             d1 = d;
             this->w1scope = this->scopes.at(i).id;
         }
 
         d = CVUtils::HammingDistance(hash2, this->scopes.at(i).phash);
-        if(d < 15 && d <= d2) {
-            b2 = true;
+        if(updateSlot2 && d < 15 && d <= d2) {
             d2 = d;
             this->w2scope = this->scopes.at(i).id;
         }
-
-//        if(b1 && b2)
-//            break;
     }
 
-    int s;
-    if(this->currentweapon == 1) {
-        s = this->w1scope;
-    } else {
-        s = this->w2scope;
-    }
-
-    if(this->rscope != s) {
-        this->rscope = s;
-        this->needupdate = true;
-    }
 }
 
-void Recognizer::attachRecognize(cv::Mat &screen)
+void Recognizer::attachRecognize(cv::Mat &screen, bool updateSlot1, bool updateSlot2)
 {
     cv::Mat a11 = CVUtils::cropMat(screen, this->w1a1_x, this->w1a1_y, this->w1a1_width, this->w1a1_height);
     CVUtils::to_black_white(a11, false);
@@ -917,12 +622,12 @@ void Recognizer::attachRecognize(cv::Mat &screen)
     for(int i=0; i<this->attachment1s.size(); i++) {
         int d = CVUtils::HammingDistance(hash11, this->attachment1s.at(i).phash);
 
-        if(d < d1) {
+        if(updateSlot1 && d < d1) {
             d1 = d;
             this->w1a1 = this->attachment1s.at(i).id;
         }
         d = CVUtils::HammingDistance(hash21, this->attachment1s.at(i).phash);
-        if(d < d2) {
+        if(updateSlot2 && d < d2) {
             d2 = d;
             this->w2a1 = this->attachment1s.at(i).id;
         }
@@ -933,13 +638,13 @@ void Recognizer::attachRecognize(cv::Mat &screen)
 
     for(int i=0; i<this->attachment2s.size(); i++) {
         int d = CVUtils::HammingDistance(hash12, this->attachment2s.at(i).phash);
-        if(d < d1) {
+        if(updateSlot1 && d < d1) {
             d1 = d;
             this->w1a2 = this->attachment2s.at(i).id;
         }
 
         d = CVUtils::HammingDistance(hash22, this->attachment2s.at(i).phash);
-        if(d < d2) {
+        if(updateSlot2 && d < d2) {
             d2 = d;
             this->w2a2 = this->attachment2s.at(i).id;
         }
@@ -950,50 +655,23 @@ void Recognizer::attachRecognize(cv::Mat &screen)
 
     for(int i=0; i<this->attachment4s.size(); i++) {
         int d = CVUtils::HammingDistance(hash14, this->attachment4s.at(i).phash);
-        if(d < d1) {
+        if(updateSlot1 && d < d1) {
             d1 = d;
             this->w1a4 = this->attachment4s.at(i).id;
         }
 
         d = CVUtils::HammingDistance(hash24, this->attachment4s.at(i).phash);
-        if(d < d2) {
+        if(updateSlot2 && d < d2) {
             d2 = d;
             this->w2a4 = this->attachment4s.at(i).id;
         }
     }
 
-    if(this->currentweapon == 1) {
-        if(this->rattachment1 != this->w1a1) {
-            this->rattachment1 = this->w1a1;
-            this->needupdate = true;
-        }
-        if(this->rattachment2 != this->w1a2) {
-            this->rattachment2 = this->w1a2;
-            this->needupdate = true;
-        }
-        if(this->rattachment4 != this->w1a4) {
-            this->rattachment4 = this->w1a4;
-            this->needupdate = true;
-        }
-    } else {
-        if(this->rattachment1 != this->w2a1) {
-            this->rattachment1 = this->w2a1;
-            this->needupdate = true;
-        }
-        if(this->rattachment2 != this->w2a2) {
-            this->rattachment2 = this->w2a2;
-            this->needupdate = true;
-        }
-        if(this->rattachment4 != this->w2a4) {
-            this->rattachment4 = this->w2a4;
-            this->needupdate = true;
-        }
-    }
 }
 
-void Recognizer::saveLua()
+bool Recognizer::saveLua()
 {
-    QFile f(QDir::temp().absolutePath() + "/" + GlobalStatic::rec_name);
+    QSaveFile f(QDir::temp().absolutePath() + "/" + GlobalStatic::rec_name);
     if(f.open(QIODevice::WriteOnly)) {
         f.write((this->luaCode.arg(this->rweapon)
                  .arg(this->rpose)
@@ -1004,8 +682,9 @@ void Recognizer::saveLua()
                  .arg(this->rattachment4))
                  .arg(this->rx)
                  .arg(this->ry).toLocal8Bit());
-        f.close();
+        return f.commit();
     }
+    return false;
 }
 
 void Recognizer::printLua()
@@ -1021,182 +700,267 @@ void Recognizer::printLua()
                 .arg(this->rattachment4));
 }
 
-void Recognizer::doRecognize(cv::Mat &screen)
+void Recognizer::syncActiveWeapon()
 {
-    if(this->isBagOpen(screen)) {
-        scopeRecognize(screen);
-        attachRecognize(screen);
-
-        if (this->bag1) {
-            int w1 = weaponNameRecognize(screen, this->w1_x, this->w1_y, this->w1_width, this->w1_height);
-            if (w1 != -1) {
-                this->w1_img = this->weapons.at(w1).gray_img;
-                this->weapon1 = this->weapons.at(w1).name;
-            }
-        }
-
-        if (this->bag2) {
-            int w2 = weaponNameRecognize(screen, this->w2_x, this->w2_y, this->w2_width, this->w2_height);
-            if (w2 != -1) {
-                this->w2_img = this->weapons.at(w2).gray_img;
-                this->weapon2 = this->weapons.at(w2).name;
-            }
-        }
-
-        if (this->currentweapon == 1 && this->rweapon != this->weapon1) {
-            this->rweapon = this->weapon1;
-            this->needupdate = true;
-        } else if (this->currentweapon == 2 && this->rweapon != this->weapon2) {
-            this->rweapon = this->weapon2;
-            this->needupdate = true;
-        }
-
-        if(this->scope_mode && this->rpose != 0) { // 打开背包关闭姿态
-            this->rpose = 0;
-            this->needupdate = true;
-        }
-    } else {
-        poseRecognize(screen);
-        // weaponRecognize(screen);
-        int choose = weaponChoose(screen);
-        if (choose != 0 && choose != this->currentweapon) {
-            this->currentweapon = choose;
-            this->needupdate = true;
-            if (currentweapon == 1) {
-                if(this->rweapon != this->weapon1) {
-                    this->rweapon = this->weapon1;
-                    this->needupdate = true;
-                }
-                if(this->rscope != this->w1scope) {
-                    this->rscope = this->w1scope;
-                    this->needupdate = true;
-                }
-                if(this->rattachment1 != this->w1a1) {
-                    this->rattachment1 = this->w1a1;
-                    this->needupdate = true;
-                }
-                if(this->rattachment2 != this->w1a2) {
-                    this->rattachment2 = this->w1a2;
-                    this->needupdate = true;
-                }
-                if(this->rattachment4 != this->w1a4) {
-                    this->rattachment4 = this->w1a4;
-                    this->needupdate = true;
-                }
-            } else {
-                if(this->rweapon != this->weapon2) {
-                    this->rweapon = this->weapon2;
-                    this->needupdate = true;
-                }
-                if(this->rscope != this->w2scope) {
-                    this->rscope = this->w2scope;
-                    this->needupdate = true;
-                }
-                if(this->rattachment1 != this->w2a1) {
-                    this->rattachment1 = this->w2a1;
-                    this->needupdate = true;
-                }
-                if(this->rattachment2 != this->w2a2) {
-                    this->rattachment2 = this->w2a2;
-                    this->needupdate = true;
-                }
-                if(this->rattachment4 != this->w2a4) {
-                    this->rattachment4 = this->w2a4;
-                    this->needupdate = true;
-                }
-            }
-        }
-
-        if(this->blood_enable) {
-            if(this->bloodrecog->doBloodRecognize(screen, this->rx, this->ry))
-                this->needupdate = true;
-        }
+    const bool firstSlot = this->currentweapon == 1;
+    const QString &weapon = firstSlot ? this->weapon1 : this->weapon2;
+    const int scope = firstSlot ? this->w1scope : this->w2scope;
+    const int a1 = firstSlot ? this->w1a1 : this->w2a1;
+    const int a2 = firstSlot ? this->w1a2 : this->w2a2;
+    const int a4 = firstSlot ? this->w1a4 : this->w2a4;
+    if (this->rweapon != weapon || this->rscope != scope || this->rattachment1 != a1
+        || this->rattachment2 != a2 || this->rattachment4 != a4) {
+        this->rweapon = weapon;
+        this->rscope = scope;
+        this->rattachment1 = a1;
+        this->rattachment2 = a2;
+        this->rattachment4 = a4;
+        this->needupdate = true;
     }
 }
 
-void Recognizer::setScopeMode(int mode)
+void Recognizer::selectWeapon(int slot)
 {
-    this->scope_mode = mode;
+    this->currentweapon = slot;
+    this->syncActiveWeapon();
+}
+
+void Recognizer::setPose(Pose pose)
+{
+    if (this->rpose != pose) {
+        this->rpose = pose;
+        this->needupdate = true;
+    }
+}
+
+void Recognizer::publishState()
+{
+    if (this->needupdate && this->saveLua())
+        this->needupdate = false;
+
+    emit updateView(this->w1_img, this->w1scope, this->w1a1, this->w1a2, this->w1a4,
+                    this->w2_img, this->w2scope, this->w2a1, this->w2a2, this->w2a4,
+                    this->rpose, this->currentweapon);
+}
+
+void Recognizer::clearInventoryConfirmation()
+{
+    this->previousInventoryWeapon1 = -1;
+    this->previousInventoryWeapon2 = -1;
+}
+
+bool Recognizer::doRecognize(cv::Mat &screen)
+{
+    if (!this->isBagOpen(screen)) {
+        this->clearInventoryConfirmation();
+        return false;
+    }
+
+    const int w1 = this->bag1
+        ? weaponNameRecognize(screen, this->w1_x, this->w1_y, this->w1_width, this->w1_height)
+        : -1;
+    const int w2 = this->bag2
+        ? weaponNameRecognize(screen, this->w2_x, this->w2_y, this->w2_width, this->w2_height)
+        : -1;
+
+    // Confirm each weapon slot on two consecutive inventory frames.
+    const bool updateSlot1 = w1 >= 0 && w1 == this->previousInventoryWeapon1;
+    const bool updateSlot2 = w2 >= 0 && w2 == this->previousInventoryWeapon2;
+    this->previousInventoryWeapon1 = w1;
+    this->previousInventoryWeapon2 = w2;
+
+    if (updateSlot1) {
+        this->w1_img = this->weapons.at(w1).gray_img;
+        this->weapon1 = this->weapons.at(w1).name;
+    }
+
+    if (updateSlot2) {
+        this->w2_img = this->weapons.at(w2).gray_img;
+        this->weapon2 = this->weapons.at(w2).name;
+    }
+
+    if (updateSlot1 || updateSlot2) {
+        scopeRecognize(screen, updateSlot1, updateSlot2);
+        attachRecognize(screen, updateSlot1, updateSlot2);
+        this->syncActiveWeapon();
+    }
+
+    return w1 >= 0 || w2 >= 0 || (this->bag1 && this->bag2);
+}
+
+namespace {
+constexpr int keyboardPollMs = 10;
+constexpr int inventoryTimeoutMs = 1200;
+
+bool isPubgWindow(HWND window)
+{
+    DWORD processId = 0;
+    GetWindowThreadProcessId(window, &processId);
+    const HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, processId);
+    if (!process)
+        return false;
+
+    wchar_t path[MAX_PATH];
+    DWORD length = MAX_PATH;
+    const bool found = QueryFullProcessImageNameW(process, 0, path, &length);
+    CloseHandle(process);
+    return found && QString::fromWCharArray(path, length).section(QLatin1Char('\\'), -1)
+        .compare(QStringLiteral("TslGame.exe"), Qt::CaseInsensitive) == 0;
+}
+
+}
+
+void Recognizer::postGameKey(unsigned virtualKey, bool released)
+{
+    if (!this->isrunning)
+        return;
+
+    unsigned key;
+    switch (virtualKey) {
+        case VK_TAB: key = InventoryKey; break;
+        case VK_ESCAPE: key = EscapeKey; break;
+        case VK_CONTROL: case VK_LCONTROL: case VK_RCONTROL: key = CrouchKey; break;
+        case 'Z': key = ProneKey; break;
+        case '1': case VK_NUMPAD1: key = FirstWeaponKey; break;
+        case '2': case VK_NUMPAD2: key = SecondWeaponKey; break;
+        case VK_MENU: case VK_LMENU: case VK_RMENU: key = AltKey; break;
+        case VK_SHIFT: case VK_LSHIFT: case VK_RSHIFT: key = ShiftKey; break;
+        default: return;
+    }
+
+    if (released) {
+        this->heldGameKeys &= ~key;
+        return;
+    }
+    if (this->heldGameKeys & key)
+        return;
+    this->heldGameKeys |= key;
+
+    if ((key & (AltKey | ShiftKey))
+        || (key == InventoryKey && (this->heldGameKeys & (AltKey | ShiftKey)))
+        || (key == CrouchKey && (this->heldGameKeys & AltKey)))
+        return;
+
+    const auto window = reinterpret_cast<quintptr>(GetForegroundWindow());
+    QMutexLocker lock(&this->pressesMutex);
+    this->gamePresses.append({window, key});
+}
+
+void Recognizer::setInputStatus(const QString &status)
+{
+    if (this->inputStatus != status) {
+        this->inputStatus = status;
+        emit inputStatusChanged(status);
+    }
+}
+
+void Recognizer::stopInventoryScan()
+{
+    this->inventoryDeadline = 0;
+    this->clearInventoryConfirmation();
+}
+
+void Recognizer::applyGameKeys(unsigned pressed, qint64 now)
+{
+    if (pressed & EscapeKey) {
+        if (this->inventoryDeadline)
+            this->setInputStatus(tr("背包截图已停止"));
+        this->stopInventoryScan();
+    } else if (pressed & InventoryKey) {
+        if (this->inventoryDeadline > now) {
+            this->stopInventoryScan();
+            this->setInputStatus(tr("背包截图已停止"));
+        } else {
+            this->clearInventoryConfirmation();
+            this->inventoryDeadline = now + inventoryTimeoutMs;
+            this->nextCapture = now;
+            this->setInputStatus(tr("收到 Tab，正在截图"));
+        }
+    }
+
+    if (pressed & CrouchKey)
+        this->setPose(this->rpose == Crouching ? Standing : Crouching);
+    if (pressed & ProneKey)
+        this->setPose(this->rpose == Prone ? Standing : Prone);
+    if (pressed & FirstWeaponKey)
+        this->selectWeapon(1);
+    if (pressed & SecondWeaponKey)
+        this->selectWeapon(2);
 }
 
 void Recognizer::recognizeLoop()
 {
-    while(this->isrunning) {
-        qint64 start = QDateTime::currentDateTime().toMSecsSinceEpoch();
+    this->stopInventoryScan();
+    this->publishState();
+    this->inputStatus.clear();
+    this->setInputStatus(tr("等待 PUBG 切到前台"));
+    QElapsedTimer clock;
+    clock.start();
 
-        if (CVUtils::screenshot_mode == 2) { // DMA Mode, DMA software will change the data in this program.
-            struct RecognizerData tempData = RecogData;
-            this->currentweapon = tempData.Index;
+    qint64 nextLuaRetry = 0;
+    HWND lastWindow = nullptr;
+    bool pubgForeground = false;
+    while (this->isrunning) {
+        const qint64 now = clock.elapsed();
+        const HWND window = GetForegroundWindow();
 
-            this->weapon1 = QString::fromLocal8Bit(tempData.Data[0].Name);
-            for (auto &w : this->weapons) {
-                if (w.name == this->weapon1) {
-                    this->w1_img =w.gray_img;
-                    break;
-                }
+        if (this->resetPoseRequested.exchange(false)) {
+            this->setPose(Standing);
+            this->publishState();
+        }
+
+        if (window != lastWindow) {
+            this->stopInventoryScan();
+            lastWindow = window;
+            pubgForeground = window && isPubgWindow(window);
+            this->setInputStatus(pubgForeground ? tr("已连接 PUBG，按 Tab 识别背包")
+                                               : tr("等待 PUBG 切到前台"));
+        }
+
+        QVector<GamePress> presses;
+        {
+            QMutexLocker lock(&this->pressesMutex);
+            presses.swap(this->gamePresses);
+        }
+        for (const GamePress &press : presses) {
+            if (pubgForeground && press.window == reinterpret_cast<quintptr>(window)) {
+                this->applyGameKeys(press.key, now);
+                this->publishState();
             }
-            this->w1scope = tempData.Data[0].Scope;
-            this->w1a1 = tempData.Data[0].A1;
-            this->w1a2 = tempData.Data[0].A2;
-            this->w1a4 = tempData.Data[0].A4;
+        }
 
-            this->weapon2 = QString::fromLocal8Bit(tempData.Data[1].Name);
-            for (auto &w : this->weapons) {
-                if (w.name == this->weapon2) {
-                    this->w2_img =w.gray_img;
-                    break;
-                }
-            }
-            this->w2scope = tempData.Data[1].Scope;
-            this->w2a1 = tempData.Data[1].A1;
-            this->w2a2 = tempData.Data[1].A2;
-            this->w2a4 = tempData.Data[1].A4;
+        if (this->inventoryDeadline && now >= this->inventoryDeadline) {
+            this->stopInventoryScan();
+            this->setInputStatus(tr("背包截图已停止"));
+        }
 
-            if (currentweapon == 0) {
-                this->rweapon = "none";
-            } else if (currentweapon == 1){
-                this->rweapon = this->weapon1;
-                this->rscope = this->w1scope;
-                this->rattachment1 = this->w1a1;
-                this->rattachment2 = this->w1a2;
-                this->rattachment4 = this->w1a4;
-            } else {
-                this->rweapon = this->weapon2;
-                this->rscope = this->w2scope;
-                this->rattachment1 = this->w2a1;
-                this->rattachment2 = this->w2a2;
-                this->rattachment4 = this->w2a4;
-            }
-            this->rpose = tempData.Pose;
-            this->rx = 0;
-            this->ry = 0;
-
-            this->needupdate = true;
-        } else {
+        if (pubgForeground && this->inventoryDeadline && now >= this->nextCapture) {
+            this->nextCapture = now + 1000 / qMax(1, this->fps.load());
             cv::Mat screen = CVUtils::screenShot();
-            if(screen.empty() || this->screen_width != screen.cols || this->screen_height != screen.rows) {
-                QThread::msleep(10);
-                continue;
+            if (GetForegroundWindow() != window) {
+                this->stopInventoryScan();
+            } else if (!screen.empty()) {
+                if (this->screen_width == screen.cols && this->screen_height == screen.rows) {
+                    if (this->doRecognize(screen)) {
+                        this->inventoryDeadline = clock.elapsed() + inventoryTimeoutMs;
+                        this->setInputStatus(tr("已匹配背包"));
+                    } else {
+                        this->setInputStatus(tr("正在截图，等待匹配背包"));
+                    }
+                    this->publishState();
+                } else {
+                    this->clearInventoryConfirmation();
+                    this->setInputStatus(tr("截图分辨率 %1×%2，识别模板 %3×%4")
+                                         .arg(screen.cols).arg(screen.rows)
+                                         .arg(this->screen_width).arg(this->screen_height));
+                }
             }
-
-            this->needupdate = false;
-            this->doRecognize(screen);
         }
 
-        if(this->needupdate) {
-            this->saveLua();
+        if (this->needupdate && now >= nextLuaRetry) {
+            nextLuaRetry = now + 100;
+            this->needupdate = !this->saveLua();
         }
-
-        emit updateView(this->w1_img, this->w1scope, this->w1a1, this->w1a2, this->w1a4,
-                        this->w2_img, this->w2scope, this->w2a1, this->w2a2, this->w2a4,
-                        this->rpose, this->currentweapon);
-
-        qint64 end = QDateTime::currentDateTime().toMSecsSinceEpoch();
-        qint64 sleeptime = 1000 / (this->fps > 0 ? this->fps : 1);
-
-        sleeptime -= (end - start);
-        if(sleeptime > 0)
-            QThread::msleep(sleeptime);
+        QThread::msleep(keyboardPollMs);
     }
-
 }
