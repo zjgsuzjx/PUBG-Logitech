@@ -211,13 +211,13 @@ bool DXGICapture::CaptureFrame(cv::Mat &out)
         return false;
     }
 
-    if (lFrameInfo.LastPresentTime.HighPart == 0) { // 忽略鼠标的更新 which can happen much faster than 60fps if you really shake the mouse
+    if (lFrameInfo.LastPresentTime.QuadPart == 0) { // 忽略鼠标的更新 which can happen much faster than 60fps if you really shake the mouse
         SAFE_RELEASE(pDesktopResource);
         this->pDeskDupl->ReleaseFrame();
 #if DXGI_LOG == 1
         f->write("Ignore Mouse Update!\n");
 #endif
-        return true;
+        return false;
     }
 
     ID3D11Texture2D *pAcquiredDesktopImage=nullptr;
@@ -308,10 +308,8 @@ cv::Mat DXGICapture::screenShot()
 #if DXGI_LOG == 1
     qint64 s = QDateTime::currentMSecsSinceEpoch();
 #endif
-    bool b = false;
-    do {
-        b = this->CaptureFrame(screen);
-    } while(!b);
+    if (!this->CaptureFrame(screen))
+        return cv::Mat();
 
 #if DXGI_LOG == 1
     qint64 e = QDateTime::currentMSecsSinceEpoch();
