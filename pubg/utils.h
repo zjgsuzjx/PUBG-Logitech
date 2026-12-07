@@ -6,9 +6,7 @@
 class Utils
 {
 public:
-    Utils();
-
-    static QString toLuaUnicode(QString &s);
+    static QString toLuaUnicode(const QString &text);
 };
 
-#endif // UTILS_H
+#endif

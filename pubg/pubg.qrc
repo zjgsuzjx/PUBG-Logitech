@@ -3,6 +3,9 @@
         <file>configc_ghub.lua</file>
         <file>macro_ghub.lua</file>
         <file>pubg.ico</file>
+        <file>theme.qss</file>
+        <file>control_arrow.png</file>
+        <file>control_check.png</file>
         <file>rec.lua</file>
         <file>weapon.lua</file>
     </qresource>

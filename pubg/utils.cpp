@@ -1,25 +1,14 @@
 #include "utils.h"
-#include <QChar>
-#include <QTextCodec>
 
-Utils::Utils()
+QString Utils::toLuaUnicode(const QString &text)
 {
-
-}
-
-QString Utils::toLuaUnicode(QString &s)
-{
-    QString rt = "";
-    QTextCodec *gbk = QTextCodec::codecForLocale();
-    foreach(QChar qc, s) {
-        ushort u = qc.unicode();
-        if(u > 127) {
-            QByteArray encoded = gbk->fromUnicode(qc);
-            for(int i=0; i<encoded.length(); i++)
-                rt += QString("\\x%1").arg(QString::number((int)encoded.at(i)&0xff, 16));
-        } else {
-            rt += qc;
-        }
+    QString result;
+    for (const char byte : text.toLocal8Bit()) {
+        const auto value = static_cast<unsigned char>(byte);
+        if (value < 32 || value >= 127 || byte == '"' || byte == '\\')
+            result += QStringLiteral("\\%1").arg(value, 3, 10, QLatin1Char('0'));
+        else
+            result += QLatin1Char(byte);
     }
-    return rt;
+    return result;
 }

@@ -1,96 +1,78 @@
 #include "loginet.h"
 #include "logitech_driver.h"
+
+#include <QNetworkDatagram>
+#include <QTimer>
 #include <QUdpSocket>
-#include <QHostAddress>
-#include <QMessageBox>
+#include <QtEndian>
 
 LogiNet::LogiNet(QObject *parent) : QObject(parent)
 {
-    this->isMouseOpen = mouse_open();
-    qDebug() << "mouseOpen " << this->isMouseOpen;
 }
 
 LogiNet::~LogiNet()
 {
-    this->stop();
-    if (this->pThread) {
-        if(this->pThread->isRunning()) {
-            this->pThread->quit();
-            this->pThread->wait();
-        }
-        disconnect(this->pThread, SIGNAL(started()), this, SLOT(mouseLoop()));
-        delete this->pThread;
-        this->pThread = NULL;
-    }
-    mouse_close();
+    stop();
 }
 
-void LogiNet::start(int port)
+QString LogiNet::start(quint16 port, const QHostAddress &sender)
 {
-    if (!this->isMouseOpen) {
-        QMessageBox msg;
-        msg.setText(QString("罗技驱动打开失败!"));
-        msg.setDefaultButton(QMessageBox::Ok);
-        msg.exec();
-        return;
+    stop();
+    auto *listener = new QUdpSocket(this);
+    const auto localAddress = sender.isLoopback() ? QHostAddress(QHostAddress::LocalHost)
+                                                 : QHostAddress(QHostAddress::AnyIPv4);
+    if (!listener->bind(localAddress, port, QUdpSocket::DontShareAddress)) {
+        const auto error = listener->errorString();
+        delete listener;
+        return error;
     }
-
-    if(this->pThread && this->isRunning)
-        return;
-
-    if (port > 1000)
-        this->port = port;
-
-    if(this->pThread == NULL) {
-        this->pThread = new QThread();
-        this->moveToThread(this->pThread);
-        connect(this->pThread, SIGNAL(started()), this, SLOT(mouseLoop()));
+    if (!mouse_open()) {
+        delete listener;
+        return tr("无法打开罗技鼠标驱动。");
     }
-    this->isRunning = true;
-    this->pThread->start();
+    socket = listener;
+    allowedSender = sender;
+    connect(socket, &QUdpSocket::readyRead, this, &LogiNet::readPending);
+    return {};
 }
 
 void LogiNet::stop()
 {
-    if(this->pThread && this->isRunning) {
-        this->isRunning = false;
-        this->pThread->wait(10);
-        this->pThread->quit();
-    }
+    if (!socket)
+        return;
+    delete socket;
+    socket = nullptr;
+    mouse_close();
 }
 
-void LogiNet::mouseLoop()
+void LogiNet::readPending()
 {
-    auto socket = new QUdpSocket();
-    if (!socket->bind(QHostAddress::Any, this->port)) {
-        return;
-    }
+    constexpr int packetSize = 32;
+    constexpr int maxPerBatch = 16;
+    constexpr int maxDelta = 4096;
 
-    while(this->isRunning) {
-        // 阻塞直到有数据可读
-        if (socket->waitForReadyRead()) {
-            // 每次只读取一个报文
-            QByteArray datagram;
-            datagram.resize(socket->pendingDatagramSize());
-            // 读取一个完整的UDP报文
-            socket->readDatagram(datagram.data(), datagram.size());
-            if (datagram.size() == sizeof(struct MouseData)) {
-                struct MouseData *data = (struct MouseData *)datagram.data();
-                uint32_t deadbeaf = 0xdeadbeaf;
-                data->randxor ^= deadbeaf;
-                uint32_t *p = (uint32_t *)data;
-                for (int i=0; p + i < &data->randxor; i++) {
-                    p[i] = p[i] ^ data->randxor;
-                }
-                if (data->magic == 0x6C6F6769) {
-                    if (data->cmd == 0x1 && this->isMouseOpen) {
-                        moveR(data->x, data->y);
-                    }
-                }
-            }
+    auto *listener = socket;
+    for (int index = 0; listener && listener->hasPendingDatagrams() && index < maxPerBatch; ++index) {
+        const auto datagram = listener->receiveDatagram(packetSize + 1);
+        const auto data = datagram.data();
+        if (data.size() != packetSize || datagram.senderAddress() != allowedSender)
+            continue;
+
+        const quint32 xorKey = qFromLittleEndian<quint32>(data.constData() + 28) ^ 0xdeadbeaf;
+        const auto decode = [&data, xorKey](int offset) {
+            return qFromLittleEndian<quint32>(data.constData() + offset) ^ xorKey;
+        };
+        if (decode(0) != 0x6c6f6769 || decode(8) != 1)
+            continue;
+
+        const auto x = static_cast<qint32>(decode(16));
+        const auto y = static_cast<qint32>(decode(20));
+        if (x >= -maxDelta && x <= maxDelta && y >= -maxDelta && y <= maxDelta
+            && (x != 0 || y != 0)) {
+            moveR(x, y);
         }
     }
-
-    socket->close();
-    delete socket;
+    if (listener && listener->hasPendingDatagrams()) {
+        QTimer::singleShot(0, listener, [this] { readPending(); });
+    }
 }

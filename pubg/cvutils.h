@@ -3,6 +3,8 @@
 
 #include <QString>
 #include <QImage>
+#include <QSize>
+#include <windows.h>
 #include <opencv2/opencv.hpp>
 
 #define BPIX 4
@@ -12,6 +14,7 @@ public:
 
     static int screenshot_mode;
     CVUtils();
+    static QSize desktopResolution();
     static cv::Mat screenShotGDI(HWND hwnd);
     static cv::Mat screenShot();
     static cv::Mat to_black_white(cv::Mat &img, bool clone);
