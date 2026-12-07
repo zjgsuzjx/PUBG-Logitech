@@ -2,18 +2,16 @@
 #define RECOGNIZEOBJECT_H
 
 #include <QString>
-#include <QImage>
-#include <opencv2/opencv.hpp>
+#include <opencv2/core.hpp>
 
 class RecognizeObject
 {
 public:
+    RecognizeObject(const QString &name, cv::Mat &image, int id);
+
     QString name;
     QString phash;
-    QImage gray_img;
     int id;
-    RecognizeObject(QString name, cv::Mat &gray, int id);
-    RecognizeObject(QString name, cv::Mat &gray, int id, int n);
 };
 
-#endif // RECOGNIZEOBJECT_H
+#endif

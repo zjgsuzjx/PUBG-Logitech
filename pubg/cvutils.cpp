@@ -1,92 +1,78 @@
 #include "cvutils.h"
 #include <windows.h>
 #include <QPixmap>
-#include <QApplication>
-#include <QScreen>
-#include <QDesktopWidget>
-#include <QWindow>
 #include <QDebug>
 #include "dxgicapture.h"
 
-BITMAPINFOHEADER createBitmapHeader(int width, int height)
-{
-     BITMAPINFOHEADER  bi;
-
-     // create a bitmap
-     bi.biSize = sizeof(BITMAPINFOHEADER);
-     bi.biWidth = width;
-     bi.biHeight = -height;  //this is the line that makes it draw upside down or not
-     bi.biPlanes = 1;
-     bi.biBitCount = 8*BPIX;
-     bi.biCompression = BI_RGB;
-     bi.biSizeImage = width*height*3;
-     bi.biXPelsPerMeter = 0;
-     bi.biYPelsPerMeter = 0;
-     bi.biClrUsed = 0;
-     bi.biClrImportant = 0;
-
-     return bi;
-}
-
 int CVUtils::screenshot_mode = 0;
 
-CVUtils::CVUtils()
-{
+CVUtils::CVUtils() = default;
 
+QSize CVUtils::desktopResolution()
+{
+    DEVMODEW mode{};
+    mode.dmSize = sizeof(mode);
+    if (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &mode))
+        return QSize(mode.dmPelsWidth, mode.dmPelsHeight);
+    return QSize(GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
 }
 
-cv::Mat CVUtils::screenShotGDI(HWND hwnd)
+cv::Mat CVUtils::screenShotGDI(HWND window)
 {
-    HDC deviceContext = GetDC(hwnd);
-    HDC memoryDeviceContext = CreateCompatibleDC(deviceContext);
+    const auto size = desktopResolution();
+    if (size.isEmpty())
+        return {};
 
-    RECT windowRect;
-    GetWindowRect(hwnd, &windowRect);
+    const HDC source = GetDC(window);
+    if (!source)
+        return {};
+    const HDC target = CreateCompatibleDC(source);
+    if (!target) {
+        ReleaseDC(window, source);
+        return {};
+    }
 
-    int height = windowRect.bottom;
-    int width = windowRect.right;
-
-    HBITMAP bitmap = CreateCompatibleBitmap(deviceContext, width, height);
-
-    SelectObject(memoryDeviceContext, bitmap);
-
-    BitBlt(memoryDeviceContext, 0, 0, width, height, deviceContext, 0, 0, SRCCOPY);
-
-
-    BITMAPINFOHEADER bi = createBitmapHeader(width, height);
-
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(info.bmiHeader);
+    info.bmiHeader.biWidth = size.width();
+    info.bmiHeader.biHeight = -size.height();
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    void *pixels = nullptr;
+    const HBITMAP bitmap = CreateDIBSection(source, &info, DIB_RGB_COLORS, &pixels, nullptr, 0);
+    cv::Mat captured;
+    if (bitmap && pixels) {
+        const auto previous = SelectObject(target, bitmap);
+        if (previous && previous != HGDI_ERROR) {
+            if (BitBlt(target, 0, 0, size.width(), size.height(), source, 0, 0, SRCCOPY)) {
+                GdiFlush();
+                const cv::Mat bgra(size.height(), size.width(), CV_8UC4, pixels);
 #if BPIX == 4
-     cv::Mat shot(height, width, CV_8UC4);
+                captured = bgra.clone();
 #else
-     cv::Mat shot(height, width, CV_8UC3);
+                cv::cvtColor(bgra, captured, cv::COLOR_BGRA2BGR);
 #endif
+            }
+            SelectObject(target, previous);
+        }
+    }
 
-    GetDIBits(memoryDeviceContext, bitmap, 0, height, shot.data, (BITMAPINFO*)&bi, DIB_RGB_COLORS);            //copy from hwindowCompatibleDC to hbwindow
-
-    DeleteObject(bitmap);
-    DeleteDC(memoryDeviceContext);
-    ReleaseDC(hwnd, deviceContext);
-    return shot;
+    if (bitmap)
+        DeleteObject(bitmap);
+    DeleteDC(target);
+    ReleaseDC(window, source);
+    return captured;
 }
 
 cv::Mat CVUtils::screenShot()
 {
-//    cv::Mat m = cv::imread("F:\\python\\pubg\\2.png");
-//    if (m.channels() == 3)
-//        cv::cvtColor(m, m, cv::COLOR_BGR2BGRA);
-//    return m;
-    if(!screenshot_mode)
-    {
-        DXGICapture *cap = DXGICapture::getInstance();
-        if(cap->success)
-            return cap->screenShot();
-
+    if (screenshot_mode == 0) {
+        auto *capture = DXGICapture::getInstance();
+        if (capture->isReady())
+            return capture->screenShot();
     }
-    HWND hwnd = GetDesktopWindow();
-    return screenShotGDI(hwnd);
-//    QScreen *screen = QGuiApplication::primaryScreen();
-//    QPixmap img = screen->grabWindow(QApplication::desktop()->winId());
-//    return QPixmapToCvMat(img, true);
+    return screenShotGDI(nullptr);
 }
 
 cv::Mat CVUtils::to_black_white(cv::Mat &img, bool clone)

@@ -2,33 +2,38 @@
 #define MAINWINDOW_H
 
 #include <QMainWindow>
-#include <QSystemTrayIcon>
-#include <QMenu>
 
-QT_BEGIN_NAMESPACE
-namespace Ui { class MainWindow; }
-QT_END_NAMESPACE
+class QBoxLayout;
+class QFrame;
+class QLabel;
+class QScreen;
+class QSystemTrayIcon;
+class QVBoxLayout;
 
 class MainWindow : public QMainWindow
 {
-    Q_OBJECT
-
 public:
-    static MainWindow *win;
-    static int version;
+    explicit MainWindow(QWidget *parent = nullptr);
 
-    QSystemTrayIcon *tray;
-    QMenu *traymenu;
-    MainWindow(QWidget *parent = nullptr);
-    ~MainWindow();
-
-    void changeEvent(QEvent *e);
+protected:
+    void changeEvent(QEvent *event) override;
+    void resizeEvent(QResizeEvent *event) override;
+    void showEvent(QShowEvent *event) override;
 
 private:
-    Ui::MainWindow *ui;
+    void watchScreen(QScreen *screen);
+    void fitToWorkArea(const QRect &workArea);
+    void updateLayout();
+    void restoreWindow();
 
-private slots:
-    void onSystemTrayIconClicked(QSystemTrayIcon::ActivationReason reason);
-    void updateSizes(int index);
+    QBoxLayout *shellLayout;
+    QBoxLayout *navigation;
+    QVBoxLayout *mainLayout;
+    QFrame *sidebar;
+    QLabel *brand;
+    QLabel *pageTitle;
+    QMetaObject::Connection workAreaConnection;
+    QSystemTrayIcon *tray = nullptr;
 };
-#endif // MAINWINDOW_H
+
+#endif

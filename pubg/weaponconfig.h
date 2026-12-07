@@ -1,34 +1,32 @@
 #ifndef WEAPONCONFIG_H
 #define WEAPONCONFIG_H
 
-#include <QString>
-#include <QImage>
-#include <QList>
-#include <QPair>
-#include <QMap>
+#include "componentlabels.h"
+
 #include <QJsonObject>
+#include <QList>
+#include <QStringList>
 
 class WeaponConfig
 {
 public:
-    QString name="";
-    QList<QPair<QString, QString>> scope;
-    QList<QPair<QString, QString>> attach1;
-    QList<QPair<QString, QString>> attach2;
-    QList<QPair<QString, QString>> attach4;
-    QList<QPair<QString, QString>> pose;
-    QString speed="";
-    QString max="";
-    QString ballistic="";
-    QImage img;
-    QString luaCode;
-    WeaponConfig();
-    QString getListString(QList<QPair<QString, QString>> &l);
-    QString getListStringAddOne(QList<QPair<QString, QString>> &l);
-    QString getStringByName(QString name, QList<QPair<QString, QString>> &l);
-    void setStringByName(QString name, QString value, QList<QPair<QString, QString> > &l);
-    QString toLuaCode();
-    QJsonObject toJsonObject();
+    explicit WeaponConfig(const QJsonObject &values = {});
+
+    QString multiplier(Component component, int id) const;
+    void setMultiplier(Component component, int id, const QString &value);
+    void clear();
+
+    QString validationError() const;
+    QString toLuaCode(const QString &name, const QString &luaTemplate) const;
+    QJsonObject toJsonObject() const;
+
+    QString speed;
+    QString max;
+    QString ballistic;
+
+private:
+    QJsonObject source;
+    QList<QStringList> multipliers;
 };
 
-#endif // WEAPONCONFIG_H
+#endif

@@ -1,273 +1,100 @@
 #include "weaponconfigview.h"
 #include "ui_weaponconfigview.h"
-#include "recognizer.h"
-#include "mainwindow.h"
-#include <QPair>
-#include <QFile>
-#include <QJsonObject>
-#include <QJsonDocument>
-#include <QJsonArray>
-#include <QPixmap>
-#include <QIcon>
-#include <QDir>
 
-WeaponConfigView::WeaponConfigView(QWidget *parent) :
-    QWidget(parent),
-    ui(new Ui::WeaponConfigView)
+#include "appfiles.h"
+#include "globalstatic.h"
+
+#include <QDir>
+#include <QFileInfo>
+#include <QIntValidator>
+#include <QSet>
+
+WeaponConfigView::WeaponConfigView(QWidget *parent)
+    : QWidget(parent), ui(new Ui::WeaponConfigView)
 {
     ui->setupUi(this);
-    QDoubleValidator *dvalid = new QDoubleValidator(0.0, 100.0, 10, this);
-    QIntValidator *ivalid = new QIntValidator(0, 999, this);
-    this->ui->lineEdit_scope->setValidator(dvalid);
-    this->ui->lineEdit_attach1->setValidator(dvalid);
-    this->ui->lineEdit_attach2->setValidator(dvalid);
-    this->ui->lineEdit_speed->setValidator(ivalid);
-    this->ui->lineEdit_max->setValidator(ivalid);
-    this->ui->lineEdit_pose->setValidator(dvalid);
+    ui->lineEdit_speed->setValidator(new QIntValidator(1, INT_MAX, this));
+    ui->lineEdit_max->setValidator(new QIntValidator(1, INT_MAX, this));
 
-    Recognizer *recog = Recognizer::getInstance();
-
-
-    QList<RecognizeObject> *weapons = &recog->weapons;
-
-    int scope_n = 0;
-    int attach1_n = 0;
-    int attach2_n = 0;
-    int attach4_n = 0;
-    for(int i=0; i < recog->scopes.size(); i++)
-        if(recog->scopes.at(i).name.indexOf('_') == -1) scope_n++;
-    for(int i=0; i < recog->attachment1s.size(); i++)
-        if(recog->attachment1s.at(i).name.indexOf('_') == -1) attach1_n++;
-    for(int i=0; i < recog->attachment2s.size(); i++)
-        if(recog->attachment2s.at(i).name.indexOf('_') == -1) attach2_n++;
-    for(int i=0; i < recog->attachment4s.size(); i++)
-        if(recog->attachment4s.at(i).name.indexOf('_') == -1) attach4_n++;
-
-    // init none weapon
-    // none武器不压枪
-    WeaponConfig none;
-    none.name = "none";
-    none.pose.append(QPair<QString, QString>({"0", "1.0"}));
-    none.pose.append(QPair<QString, QString>({"1", "1.0"}));
-    none.pose.append(QPair<QString, QString>({"2", "1.0"}));
-
-    for(int i=0; i < scope_n; i++)
-        none.scope.append(QPair<QString, QString>({QString::number(i), "1.0"}));
-    for(int i=0; i < attach1_n; i++)
-        none.attach1.append(QPair<QString, QString>({QString::number(i), "1.0"}));
-    for(int i=0; i < attach2_n; i++)
-        none.attach2.append(QPair<QString, QString>({QString::number(i), "1.0"}));
-    for(int i=0; i < attach4_n; i++)
-        none.attach4.append(QPair<QString, QString>({QString::number(i), "1.0"}));
-
-    none.speed = "100";
-    none.max = "40";
-    none.ballistic = "{1,0},\n{40,0}";
-    this->weaponConfigs.append(none);
-
-    // read json saved config file
-    bool json_ok = false;
-
-    QString name = "weapon";
-    QFile jsonf(QApplication::applicationDirPath() + "/resource/" + name + ".json");
-    QJsonDocument document;
-    QJsonObject jsonObj;
-    if(jsonf.open(QIODevice::ReadOnly | QIODevice::Text)) {
-        QString jsonstr = jsonf.readAll();
-        jsonf.close();
-        QJsonParseError err;
-        document = QJsonDocument::fromJson(jsonstr.toUtf8(), &err);
-        if(err.error == QJsonParseError::NoError) {
-            jsonObj = document.object();
-            json_ok = true;
-        }
+    QString loadError;
+    configuration = AppFiles::readJson(AppFiles::resource(QStringLiteral("weapon.json")), &loadError);
+    luaTemplate = QString::fromUtf8(AppFiles::read(QStringLiteral(":/weapon.lua")));
+    QSet<QString> names;
+    const QDir resourceDir(AppFiles::resource(QString()));
+    for (const auto &resolution : resourceDir.entryList(QDir::Dirs | QDir::NoDotAndDotDot)) {
+        const QDir guns(resourceDir.filePath(resolution + QStringLiteral("/gun")));
+        for (const auto &file : guns.entryInfoList({QStringLiteral("*.png")}, QDir::Files))
+            names.insert(file.completeBaseName());
+    }
+    for (auto entry = configuration.constBegin(); entry != configuration.constEnd(); ++entry) {
+        if (entry.value().isObject())
+            names.insert(entry.key());
+    }
+    names.remove(QStringLiteral("none"));
+    QStringList sortedNames = names.values();
+    sortedNames.sort(Qt::CaseInsensitive);
+    for (const auto &name : sortedNames) {
+        profiles.insert(name, WeaponConfig(configuration.value(name).toObject()));
+        ui->comboBox_weapon->addItem(name.toUpper(), name);
     }
 
-    if(recog->init_success) {
-        // init exist weapon
-        for(int i=0; i < weapons->size(); i++) {
-            WeaponConfig w;
-            w.name = weapons->at(i).name;
-            w.img = weapons->at(i).gray_img;
+    editors = {
+        {Component::Scope, ui->comboBox_scope, ui->lineEdit_scope, 0},
+        {Component::Muzzle, ui->comboBox_attach1, ui->lineEdit_attach1, 0},
+        {Component::Grip, ui->comboBox_attach2, ui->lineEdit_attach2, 0},
+        {Component::Stock, ui->comboBox_attach4, ui->lineEdit_attach4, 0},
+        {Component::Pose, ui->comboBox_pose, ui->lineEdit_pose, 1}
+    };
+    for (int index = 0; index < editors.size(); ++index) {
+        auto &editor = editors[index];
+        const int end = editor.id + componentCount(editor.component);
+        for (int id = editor.id; id < end; ++id)
+            editor.choice->addItem(componentLabel(editor.component, id), id);
 
-            bool pose_init = false;
-            bool scope_init = false;
-            bool attach1_init = false;
-            bool attach2_init = false;
-            bool attach4_init = false;
+        connect(editor.choice, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+                [this, index](int choice) {
+            auto selected = profiles.find(currentWeapon);
+            if (choice < 0 || selected == profiles.end())
+                return;
 
-            if(json_ok && jsonObj.contains(w.name)) { // 保存的json配置存在改weapon则读取保存的配置
-                QJsonValue v = jsonObj.value(w.name);
-                if(v.isObject()) { // 要求值为新的jsonObject
-                    QJsonObject weaponobj = v.toObject();
-                    QJsonValue vv;
-                    if(weaponobj.contains("pose_sensitive")) {
-                        vv = weaponobj.value("pose_sensitive");
-                        if(vv.isArray()) {
-                            QJsonArray arr = vv.toArray();
-                            int n_min = MIN(arr.size(), 3); // pose最多3种
-                            int j;
-                            // ignored pose null 0
-                            for(j=0; j<n_min; j++) {
-                                w.pose.append(QPair<QString, QString>({QString::number(j+1), arr.at(j).toString()}));
-                            }
-                            for(; j<3; j++) // 不满默认填1.0
-                                w.pose.append(QPair<QString, QString>({QString::number(j+1), "1.0"}));
-                            pose_init = true;
-                        }
-                    }
-
-                    if(weaponobj.contains("scope_sensitive")) {
-                        vv = weaponobj.value("scope_sensitive");
-                        if(vv.isArray()) {
-                            QJsonArray arr = vv.toArray();
-                            int n_min = MIN(arr.size(), scope_n);
-                            int j;
-                            for(j=0; j<n_min; j++) {
-                                w.scope.append(QPair<QString, QString>({QString::number(j), arr.at(j).toString()}));
-                            }
-                            for(; j<scope_n; j++)
-                                w.scope.append(QPair<QString, QString>({QString::number(j), "1.0"}));
-                            scope_init = true;
-                        }
-                    }
-
-                    if(weaponobj.contains("a1_sensitive")) {
-                        vv = weaponobj.value("a1_sensitive");
-                        if(vv.isArray()) {
-                            QJsonArray arr = vv.toArray();
-                            int n_min = MIN(arr.size(), attach2_n);
-                            int j;
-                            for(j=0; j<n_min; j++) {
-                                w.attach1.append(QPair<QString, QString>({QString::number(j), arr.at(j).toString()}));
-                            }
-                            for(; j<attach1_n; j++)
-                                w.attach1.append(QPair<QString, QString>({QString::number(j), "1.0"}));
-                            attach1_init = true;
-                        }
-                    }
-
-                    if(weaponobj.contains("a2_sensitive")) {
-                        vv = weaponobj.value("a2_sensitive");
-                        if(vv.isArray()) {
-                            QJsonArray arr = vv.toArray();
-                            int n_min = MIN(arr.size(), attach2_n);
-                            int j;
-                            for(j=0; j<n_min; j++) {
-                                w.attach2.append(QPair<QString, QString>({QString::number(j), arr.at(j).toString()}));
-                            }
-                            for(; j<attach2_n; j++)
-                                w.attach2.append(QPair<QString, QString>({QString::number(j), "1.0"}));
-                            attach2_init = true;
-                        }
-                    }
-
-                    if(weaponobj.contains("a4_sensitive")) {
-                        vv = weaponobj.value("a4_sensitive");
-                        if(vv.isArray()) {
-                            QJsonArray arr = vv.toArray();
-                            int n_min = MIN(arr.size(), attach4_n);
-                            int j;
-                            for(j=0; j<n_min; j++) {
-                                w.attach4.append(QPair<QString, QString>({QString::number(j), arr.at(j).toString()}));
-                            }
-                            for(; j<attach4_n; j++)
-                                w.attach4.append(QPair<QString, QString>({QString::number(j), "1.0"}));
-                            attach4_init = true;
-                        }
-                    }
-
-                    if(weaponobj.contains("speed")) {
-                        vv = weaponobj.value("speed");
-                        w.speed = vv.toString("");
-                    }
-
-                    if(weaponobj.contains("max")) {
-                        vv = weaponobj.value("max");
-                        w.max = vv.toString("");
-                    }
-
-                    if(weaponobj.contains("ballistic")) {
-                        vv = weaponobj.value("ballistic");
-                        w.ballistic += vv.toString("");
-                    }
-                }
-            }
-            if(!pose_init) {
-                for(int j=0; j<3; j++) {
-                    w.pose.append(QPair<QString, QString>({QString::number(j), "1.0"}));
-                }
-            }
-            if(!scope_init) {
-                for(int j=0; j<scope_n; j++) {
-                    w.scope.append(QPair<QString, QString>({QString::number(j), "1.0"}));
-                }
-            }
-            if(!attach1_init) {
-                for(int j=0; j<attach1_n; j++) {
-                    w.attach1.append(QPair<QString, QString>({QString::number(j), "1.0"}));
-                }
-            }
-            if(!attach2_init) {
-                for(int j=0; j<attach2_n; j++) {
-                    w.attach2.append(QPair<QString, QString>({QString::number(j), "1.0"}));
-                }
-            }
-            if(!attach4_init) {
-                for(int j=0; j<attach4_n; j++) {
-                    w.attach4.append(QPair<QString, QString>({QString::number(j), "1.0"}));
-                }
-            }
-            this->weaponConfigs.append(w);
-        }
-
-        this->ui->comboBox_weapon->setIconSize(QSize(70,20));
-        // ignore weapon none
-        for(int i=1;i<this->weaponConfigs.size(); i++) {
-            this->ui->comboBox_weapon->addItem(QIcon(QPixmap::fromImage(this->weaponConfigs.at(i).img)), this->weaponConfigs.at(i).name);
-        }
-
-        this->ui->comboBox_scope->setIconSize(QSize(30,30));
-        for(int i=0;i<recog->scopes.size(); i++) {
-            this->ui->comboBox_scope->addItem(QIcon(QPixmap::fromImage(recog->scopes.at(i).gray_img)), recog->scopes.at(i).name);
-        }
-
-        this->ui->comboBox_attach1->setIconSize(QSize(30,30));
-        for(int i=0;i<recog->attachment1s.size(); i++) {
-            if(recog->attachment1s.at(i).name.indexOf('_') == -1)
-                this->ui->comboBox_attach1->addItem(QIcon(QPixmap::fromImage(recog->attachment1s.at(i).gray_img)), recog->attachment1s.at(i).name);
-        }
-
-        this->ui->comboBox_attach2->setIconSize(QSize(30,30));
-        for(int i=0;i<recog->attachment2s.size(); i++) {
-            if(recog->attachment2s.at(i).name.indexOf('_') == -1)
-                this->ui->comboBox_attach2->addItem(QIcon(QPixmap::fromImage(recog->attachment2s.at(i).gray_img)), recog->attachment2s.at(i).name);
-        }
-
-        this->ui->comboBox_attach4->setIconSize(QSize(30,30));
-        for(int i=0;i<recog->attachment4s.size(); i++) {
-            if(recog->attachment4s.at(i).name.indexOf('_') == -1)
-                this->ui->comboBox_attach4->addItem(QIcon(QPixmap::fromImage(recog->attachment4s.at(i).gray_img)), recog->attachment4s.at(i).name);
-        }
-
-        this->ui->comboBox_pose->setIconSize(QSize(30,30));
-        // ignore pose none
-        for(int i=1;i<=3; i++) {
-            this->ui->comboBox_pose->addItem(QIcon(QPixmap::fromImage(recog->poses.at(i).gray_img)), recog->poses.at(i).name);
-        }
-        if(this->weaponConfigs.size() > 1) {
-            this->weapon_index = 1;
-        } else
-            this->weapon_index = 0;
-
-
-        this->setInfoByIndex(this->weapon_index);
-        this->saveWeaponLua();
-
-        this->init_success = true;
+            auto &editor = editors[index];
+            selected.value().setMultiplier(editor.component, editor.id, editor.field->text());
+            editor.id = editor.choice->itemData(choice).toInt();
+            editor.field->setText(selected.value().multiplier(editor.component, editor.id));
+        });
     }
 
+    connect(ui->comboBox_weapon, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, &WeaponConfigView::selectWeapon);
+    connect(ui->pushButton_save, &QPushButton::clicked, this, &WeaponConfigView::saveProfiles);
+    connect(ui->pushButton_delete, &QPushButton::clicked, this, [this] {
+        auto weapon = profiles.find(currentWeapon);
+        if (weapon == profiles.end())
+            return;
+        weapon.value().clear();
+        showWeapon();
+        ui->weaponStatus->setText(tr("已清空 %1，保存后生效。").arg(currentWeapon));
+    });
 
+    if (profiles.isEmpty()) {
+        ui->weaponSelectCard->setEnabled(false);
+        ui->attachmentCard->setEnabled(false);
+        ui->ballisticCard->setEnabled(false);
+        ui->pushButton_save->setEnabled(false);
+        ui->pushButton_delete->setEnabled(false);
+    }
+    selectWeapon(ui->comboBox_weapon->currentIndex());
+    if (!loadError.isEmpty()) {
+        ui->weaponStatus->setText(tr("读取武器配置失败：%1").arg(loadError));
+        return;
+    }
+    if (profiles.isEmpty()) {
+        ui->weaponStatus->setText(tr("未找到武器配置，请检查 resource 目录。"));
+        return;
+    }
+    const auto error = writeLua();
+    if (!error.isEmpty())
+        ui->weaponStatus->setText(tr("生成脚本失败：%1").arg(error));
 }
 
 WeaponConfigView::~WeaponConfigView()
@@ -275,141 +102,72 @@ WeaponConfigView::~WeaponConfigView()
     delete ui;
 }
 
-void WeaponConfigView::setInfoByIndex(int index)
+void WeaponConfigView::selectWeapon(int index)
 {
-    WeaponConfig curw = this->weaponConfigs.at(index);
-    this->ui->lineEdit_scope->setText(curw.getStringByName(this->ui->comboBox_scope->currentText(), curw.scope));
-    this->ui->lineEdit_attach1->setText(curw.getStringByName(this->ui->comboBox_attach1->currentText(), curw.attach1));
-    this->ui->lineEdit_attach2->setText(curw.getStringByName(this->ui->comboBox_attach2->currentText(), curw.attach2));
-    this->ui->lineEdit_attach4->setText(curw.getStringByName(this->ui->comboBox_attach4->currentText(), curw.attach4));
-    this->ui->lineEdit_pose->setText(curw.getStringByName(this->ui->comboBox_pose->currentText(), curw.pose));
-
-    this->ui->lineEdit_speed->setText(curw.speed);
-    this->ui->lineEdit_max->setText(curw.max);
-
-    this->ui->textEdit_ballistic->setText(curw.ballistic);
+    saveEditor();
+    currentWeapon = ui->comboBox_weapon->itemData(index).toString();
+    showWeapon();
 }
 
-void WeaponConfigView::saveInfoByIndex(int index)
+void WeaponConfigView::showWeapon()
 {
-    auto &curw = this->weaponConfigs[index];
-    curw.setStringByName(this->ui->comboBox_scope->currentText(), this->ui->lineEdit_scope->text(), curw.scope);
-    curw.setStringByName(this->ui->comboBox_attach1->currentText(), this->ui->lineEdit_attach1->text(), curw.attach1);
-    curw.setStringByName(this->ui->comboBox_attach2->currentText(), this->ui->lineEdit_attach2->text(), curw.attach2);
-    curw.setStringByName(this->ui->comboBox_attach4->currentText(), this->ui->lineEdit_attach4->text(), curw.attach4);
-    curw.setStringByName(this->ui->comboBox_pose->currentText(), this->ui->lineEdit_pose->text(), curw.pose);
-    curw.speed = this->ui->lineEdit_speed->text();
-    curw.max = this->ui->lineEdit_max->text();
-    curw.ballistic = this->ui->textEdit_ballistic->toPlainText();
+    const auto weapon = profiles.constFind(currentWeapon);
+    if (weapon == profiles.cend())
+        return;
+
+    for (const auto &editor : editors)
+        editor.field->setText(weapon.value().multiplier(editor.component, editor.id));
+    ui->lineEdit_speed->setText(weapon.value().speed);
+    ui->lineEdit_max->setText(weapon.value().max);
+    ui->textEdit_ballistic->setPlainText(weapon.value().ballistic);
 }
 
-void WeaponConfigView::saveWeaponLua(void)
+void WeaponConfigView::saveEditor()
 {
-    // save lua file to Temp path
-    QFile luaf(QDir::temp().absolutePath() + "/weapon.lua");
-    if(luaf.open(QIODevice::WriteOnly)) {
-        for(int i=0; i<this->weaponConfigs.size(); i++) {
-            luaf.write(this->weaponConfigs[i].toLuaCode().toLocal8Bit());
+    auto weapon = profiles.find(currentWeapon);
+    if (weapon == profiles.end())
+        return;
+
+    for (const auto &editor : editors)
+        weapon.value().setMultiplier(editor.component, editor.id, editor.field->text());
+    weapon.value().speed = ui->lineEdit_speed->text().trimmed();
+    weapon.value().max = ui->lineEdit_max->text().trimmed();
+    weapon.value().ballistic = ui->textEdit_ballistic->toPlainText().trimmed();
+}
+
+QString WeaponConfigView::writeLua() const
+{
+    if (luaTemplate.isEmpty())
+        return tr("找不到武器脚本模板。");
+
+    QString script;
+    for (auto weapon = profiles.constBegin(); weapon != profiles.constEnd(); ++weapon)
+        script += weapon.value().toLuaCode(weapon.key(), luaTemplate);
+    return AppFiles::write(AppFiles::temporary(GlobalStatic::weapon_name), script.toUtf8());
+}
+
+void WeaponConfigView::saveProfiles()
+{
+    saveEditor();
+    auto updated = configuration;
+    for (auto weapon = profiles.constBegin(); weapon != profiles.constEnd(); ++weapon) {
+        const auto error = weapon.value().validationError();
+        if (!error.isEmpty()) {
+            ui->weaponStatus->setText(tr("%1：%2").arg(weapon.key(), error));
+            const int index = ui->comboBox_weapon->findData(weapon.key());
+            if (index >= 0)
+                ui->comboBox_weapon->setCurrentIndex(index);
+            return;
         }
-        luaf.close();
+        updated.insert(weapon.key(), weapon.value().toJsonObject());
     }
-}
-
-void WeaponConfigView::on_comboBox_weapon_currentIndexChanged(int index)
-{
-    if(init_success) {
-        this->saveInfoByIndex(this->weapon_index);
-        setInfoByIndex(index+1); // 切换武器信息
+    const auto error = AppFiles::writeJson(AppFiles::resource(QStringLiteral("weapon.json")), updated);
+    if (!error.isEmpty()) {
+        ui->weaponStatus->setText(tr("保存失败：%1").arg(error));
+        return;
     }
-    this->weapon_index = index + 1; // 0为none武器，none武器未添加进comboBox
+    configuration = updated;
+    const auto scriptError = writeLua();
+    ui->weaponStatus->setText(scriptError.isEmpty() ? tr("武器参数已保存。")
+        : tr("参数已保存，生成脚本失败：%1。可再次保存以重试。").arg(scriptError));
 }
-
-
-void WeaponConfigView::on_comboBox_scope_currentIndexChanged(int index)
-{
-    if(init_success) {
-        auto &curw = this->weaponConfigs[this->weapon_index];
-        curw.setStringByName(this->ui->comboBox_scope->itemText(this->scope_index), this->ui->lineEdit_scope->text(), curw.scope);
-        this->ui->lineEdit_scope->setText(curw.getStringByName(this->ui->comboBox_scope->itemText(index), curw.scope));
-    }
-    this->scope_index = index;
-
-}
-
-
-void WeaponConfigView::on_comboBox_attach1_currentIndexChanged(int index)
-{
-    if(init_success) {
-        auto &curw = this->weaponConfigs[this->weapon_index];
-        curw.setStringByName(this->ui->comboBox_attach1->itemText(this->attach1_index), this->ui->lineEdit_attach1->text(), curw.attach1);
-        this->ui->lineEdit_attach1->setText(curw.getStringByName(this->ui->comboBox_attach1->itemText(index), curw.attach1));
-    }
-    this->attach1_index = index;
-}
-
-
-void WeaponConfigView::on_comboBox_attach2_currentIndexChanged(int index)
-{
-    if(init_success) {
-        auto &curw = this->weaponConfigs[this->weapon_index];
-        curw.setStringByName(this->ui->comboBox_attach2->itemText(this->attach2_index), this->ui->lineEdit_attach2->text(), curw.attach2);
-        this->ui->lineEdit_attach2->setText(curw.getStringByName(this->ui->comboBox_attach2->itemText(index), curw.attach2));
-        this->attach2_index = index;
-    }
-}
-
-void WeaponConfigView::on_comboBox_attach4_currentIndexChanged(int index)
-{
-    if(init_success) {
-        auto &curw = this->weaponConfigs[this->weapon_index];
-        curw.setStringByName(this->ui->comboBox_attach4->itemText(this->attach4_index), this->ui->lineEdit_attach4->text(), curw.attach4);
-        this->ui->lineEdit_attach4->setText(curw.getStringByName(this->ui->comboBox_attach4->itemText(index), curw.attach4));
-        this->attach4_index = index;
-    }
-}
-
-void WeaponConfigView::on_comboBox_pose_currentIndexChanged(int index)
-{
-    if(init_success) {
-        auto &curw = this->weaponConfigs[this->weapon_index];
-        curw.setStringByName(this->ui->comboBox_pose->itemText(this->pose_index), this->ui->lineEdit_pose->text(), curw.pose);
-        this->ui->lineEdit_pose->setText(curw.getStringByName(this->ui->comboBox_pose->itemText(index), curw.pose));
-        this->pose_index = index;
-    }
-}
-
-
-void WeaponConfigView::on_pushButton_delete_clicked()
-{
-    this->ui->lineEdit_scope->setText("");
-    this->ui->lineEdit_attach1->setText("");
-    this->ui->lineEdit_attach2->setText("");
-    this->ui->lineEdit_attach4->setText("");
-    this->ui->lineEdit_speed->setText("");
-    this->ui->lineEdit_max->setText("");
-    this->ui->lineEdit_pose->setText("");
-    this->ui->textEdit_ballistic->setText("");
-}
-
-void WeaponConfigView::on_pushButton_save_clicked()
-{
-    if(init_success) {
-        this->saveInfoByIndex(this->weapon_index);
-
-        // save json file to current path
-        QJsonObject jobj;
-        for(int i=1; i<this->weaponConfigs.size(); i++) {
-            jobj.insert(this->weaponConfigs[i].name, this->weaponConfigs[i].toJsonObject());
-        }
-        QJsonDocument doc;
-        doc.setObject(jobj);
-        QFile jsonf(QApplication::applicationDirPath() + "/resource/weapon.json");
-        if(jsonf.open(QIODevice::WriteOnly | QIODevice::Text)) {
-            jsonf.write(doc.toJson());
-            jsonf.close();
-        }
-
-        this->saveWeaponLua();
-    }
-}
-

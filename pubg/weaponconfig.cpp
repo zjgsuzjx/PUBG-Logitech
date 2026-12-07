@@ -1,171 +1,148 @@
 #include "weaponconfig.h"
+
+#include "utils.h"
+
+#include <QCoreApplication>
 #include <QJsonArray>
-#include <QFile>
+#include <QRegularExpression>
+#include <QtMath>
 
-WeaponConfig::WeaponConfig()
+namespace {
+const Component components[] = {Component::Scope, Component::Muzzle, Component::Grip, Component::Stock, Component::Pose};
+const char *keys[] = {"scope_sensitive", "a1_sensitive", "a2_sensitive", "a4_sensitive", "pose_sensitive"};
+
+QString numberText(const QJsonValue &value)
 {
-    QFile f(":/weapon.lua");
-    if(f.open(QIODevice::ReadOnly|QIODevice::Text)) {
-        this->luaCode = f.readAll();
-        f.close();
-    }
+    return value.isDouble() ? QString::number(value.toDouble(), 'g', 16) : value.toString().trimmed();
 }
 
-QString WeaponConfig::getListString(QList<QPair<QString, QString> > &l)
+QString tr(const char *message)
 {
-    QString s = "";
-    for(int i = 0; i < l.size(); i++) {
-        QString key = QString::number(i);
-        int j;
-        for(j = 0; j < l.size(); j++) {
-            if(l.at(j).first == key) {
-                s += l.at(j).second + ",";
-                break;
-            }
-        }
-        if(j == l.size())
-            return "";
-    }
-    return s;
+    return QCoreApplication::translate("WeaponConfig", message);
 }
 
-QString WeaponConfig::getListStringAddOne(QList<QPair<QString, QString> > &l)
+bool positiveInteger(const QString &text)
 {
-    QString s = "";
-    for(int i = 0; i < l.size(); i++) {
-        QString key = QString::number(i+1);
-        int j;
-        for(j = 0; j < l.size(); j++) {
-            if(l.at(j).first == key) {
-                s += l.at(j).second + ",";
-                break;
-            }
-        }
-        if(j == l.size())
-            return "";
-    }
-    return s;
+    bool ok;
+    const int value = text.toInt(&ok);
+    return ok && value > 0;
 }
 
-QString WeaponConfig::getStringByName(QString name, QList<QPair<QString, QString> > &l)
+bool parseBallistic(const QString &text, QStringList *normalized = nullptr)
 {
-    for(int i = 0; i < l.size(); i++) {
-        if(l.at(i).first == name)
-            return l.at(i).second;
+    // Older profiles can include extra numeric columns and trailing commas in each row.
+    static const QRegularExpression row(QStringLiteral(
+        R"(\s*\{\s*(\d+)\s*,\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+))(?:\s*,\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+))*\s*,?\s*\}\s*)"));
+    int previous = 0;
+    int offset = 0;
+    while (offset < text.size()) {
+        const auto match = row.match(text, offset, QRegularExpression::NormalMatch,
+                                     QRegularExpression::AnchoredMatchOption);
+        if (!match.hasMatch())
+            return false;
+        bool ok;
+        const int bullet = match.captured(1).toInt(&ok);
+        if (!ok || bullet <= previous)
+            return false;
+        const double displacement = match.captured(2).toDouble(&ok);
+        if (!ok || !qIsFinite(displacement))
+            return false;
+        if (normalized)
+            normalized->append(QStringLiteral("{%1,%2}").arg(bullet).arg(displacement, 0, 'g', 16));
+        previous = bullet;
+        offset = match.capturedEnd();
+        if (offset < text.size() && text.at(offset++) != QLatin1Char(','))
+            return false;
     }
-    return "";
+    return previous > 0;
+}
 }
 
-void WeaponConfig::setStringByName(QString name, QString value, QList<QPair<QString, QString> > &l)
+WeaponConfig::WeaponConfig(const QJsonObject &values) : source(values)
 {
-    for(int i = 0; i < l.size(); i++) {
-        if(l.at(i).first == name) {
-            l[i].second = value;
-            return;
+    for (const auto component : components) {
+        const auto array = values.value(QLatin1String(keys[static_cast<int>(component)])).toArray();
+        QStringList entries;
+        for (int index = 0; index < componentCount(component); ++index) {
+            const auto text = numberText(array.at(index));
+            entries.append(text.isEmpty() ? QStringLiteral("1.0") : text);
         }
+        multipliers.append(entries);
     }
+    speed = numberText(values.value(QStringLiteral("speed")));
+    max = numberText(values.value(QStringLiteral("max")));
+    ballistic = values.value(QStringLiteral("ballistic")).toString().trimmed();
 }
 
-QString WeaponConfig::toLuaCode()
+QString WeaponConfig::multiplier(Component component, int id) const
 {
-    if(this->name == "" || this->pose.size() == 0 ||
-            this->scope.size() == 0 || this->attach1.size() == 0 ||
-            this->attach2.size() == 0 || this->attach4.size() == 0  || this->speed == "" ||
-            this->max == "" || this->ballistic == "") return "";
-
-    return this->luaCode.arg(this->name,
-                             getListStringAddOne(this->pose),
-                             getListString(this->scope),
-                             getListString(this->attach1),
-                             getListString(this->attach2),
-                             getListString(this->attach4),
-                             this->speed,
-                             this->max)
-                        .arg(this->ballistic);
+    return multipliers.at(static_cast<int>(component)).value(id - firstComponentId(component));
 }
 
-QJsonObject WeaponConfig::toJsonObject()
+void WeaponConfig::setMultiplier(Component component, int id, const QString &text)
 {
-    QJsonObject jsonObj;
-    QJsonArray pose_arr;
-    QJsonArray scope_arr;
-    QJsonArray attach1_arr;
-    QJsonArray attach2_arr;
-    QJsonArray attach4_arr;
+    auto &entries = multipliers[static_cast<int>(component)];
+    const int index = id - firstComponentId(component);
+    if (index >= 0 && index < entries.size())
+        entries[index] = text.trimmed().isEmpty() ? QStringLiteral("1.0") : text.trimmed();
+}
 
-    for(int i = 0; i < pose.size(); i++) {
-        QString key = QString::number(i+1);
-        int j;
-        for(j = 0; j < pose.size(); j++) {
-            if(pose[j].first == key) {
-                pose_arr.append(QJsonValue(pose[j].second));
-                break;
-            }
+void WeaponConfig::clear()
+{
+    speed.clear();
+    max.clear();
+    ballistic.clear();
+    for (auto &entries : multipliers)
+        for (auto &entry : entries)
+            entry = QStringLiteral("1.0");
+}
+
+QString WeaponConfig::validationError() const
+{
+    for (const auto component : components) {
+        const auto &entries = multipliers.at(static_cast<int>(component));
+        for (int index = 0; index < entries.size(); ++index) {
+            bool ok;
+            const double value = entries.at(index).toDouble(&ok);
+            if (!ok || !qIsFinite(value) || value < 0)
+                return tr("「%1」的倍率必须是非负数字。").arg(componentLabel(component, index + firstComponentId(component)));
         }
-        if(j == pose.size())
-            break;
     }
+    if (speed.isEmpty() && max.isEmpty() && ballistic.isEmpty())
+        return {};
+    if (!positiveInteger(speed) || !positiveInteger(max))
+        return tr("射击间隔和最大弹量必须是正整数。");
+    if (!parseBallistic(ballistic))
+        return tr("弹道应填写为 {起始弹序, 位移}，各段用逗号分隔，起始弹序须递增。");
+    return {};
+}
 
-    for(int i = 0; i < scope.size(); i++) {
-        QString key = QString::number(i);
-        int j;
-        for(j = 0; j < scope.size(); j++) {
-            if(scope[j].first == key) {
-                scope_arr.append(QJsonValue(scope[j].second));
-                break;
-            }
-        }
-        if(j == scope.size()) break;
+QString WeaponConfig::toLuaCode(const QString &name, const QString &luaTemplate) const
+{
+    if (ballistic.isEmpty() || !validationError().isEmpty())
+        return {};
+    const auto values = [this](Component component) {
+        QStringList normalized;
+        for (const auto &text : multipliers.at(static_cast<int>(component)))
+            normalized.append(QString::number(text.toDouble(), 'g', 16));
+        return normalized.join(QLatin1Char(','));
+    };
+    QStringList rows;
+    parseBallistic(ballistic, &rows);
+    return luaTemplate.arg(Utils::toLuaUnicode(name), values(Component::Pose), values(Component::Scope),
+                           values(Component::Muzzle), values(Component::Grip), values(Component::Stock),
+                           QString::number(speed.toInt()), QString::number(max.toInt()), rows.join(QStringLiteral(",\n")));
+}
+
+QJsonObject WeaponConfig::toJsonObject() const
+{
+    auto object = source;
+    for (const auto component : components) {
+        const auto index = static_cast<int>(component);
+        object.insert(QLatin1String(keys[index]), QJsonArray::fromStringList(multipliers.at(index)));
     }
-
-    for(int i = 0; i < attach1.size(); i++) {
-        QString key = QString::number(i);
-        int j;
-        for(j = 0; j < attach1.size(); j++) {
-            if(attach1[j].first == key) {
-                attach1_arr.append(QJsonValue(attach1[j].second));
-                break;
-            }
-        }
-        if(j == attach1.size()) break;
-    }
-
-    for(int i = 0; i < attach2.size(); i++) {
-        QString key = QString::number(i);
-        int j;
-        for(j=0; j<attach2.size(); j++) {
-            if(attach2[j].first == key) {
-                attach2_arr.append(QJsonValue(attach2[j].second));
-                break;
-            }
-        }
-        if(j == attach2.size())
-            break;
-    }
-
-    for(int i = 0; i < attach4.size(); i++) {
-        QString key = QString::number(i);
-        int j;
-        for(j=0; j<attach4.size(); j++) {
-            if(attach4[j].first == key) {
-                attach4_arr.append(QJsonValue(attach4[j].second));
-                break;
-            }
-        }
-        if(j == attach4.size())
-            break;
-    }
-
-    jsonObj.insert("pose_sensitive", pose_arr);
-    jsonObj.insert("scope_sensitive", scope_arr);
-    jsonObj.insert("a1_sensitive", attach1_arr);
-    jsonObj.insert("a2_sensitive", attach2_arr);
-    jsonObj.insert("a4_sensitive", attach4_arr);
-
-    jsonObj.insert("speed", QJsonValue(this->speed));
-    jsonObj.insert("max", QJsonValue(this->max));
-
-    jsonObj.insert("ballistic", QJsonValue(this->ballistic));
-
-    return jsonObj;
+    object.insert(QStringLiteral("speed"), speed);
+    object.insert(QStringLiteral("max"), max);
+    object.insert(QStringLiteral("ballistic"), ballistic);
+    return object;
 }

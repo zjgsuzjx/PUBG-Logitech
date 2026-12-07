@@ -2,7 +2,7 @@
 
 无精力维护，已开源全部源码，有兴趣的自己拿去玩
 
-除QT外需要自行编译OpenCV库
+需要 Windows x64、Qt 5 和 OpenCV。
 
 # PUBG罗技鼠标宏自动识别压枪V1.0
 
@@ -26,24 +26,23 @@ v1.0版本对原有旧版本做了进一步完善与升级，简化操作逻辑�
 
 ### 使用方式
 
-* 下载后运行pubg.exe
-* 点开武器参数选项卡，配置好参数后点击**保存**，此时会在C盘用户文件夹的Temp目录下生成weapon.lua脚本保存武器的参数
-* 点开宏配置选项卡，修改垂直灵敏度为你自己游戏中的垂直灵敏度
-* 默认弹道为**35开镜灵敏度**，计算公式未解决暂时不可修改，采用如下方式之一使宏正常压枪
-  1. 修改游戏内开镜灵敏度为35与作者保持一致
-  2. 自行调整垂直灵敏度，压枪幅度较大则调高，反之调低
-* 点击宏配置选项卡**应用**，此时会在C盘用户文件夹的Temp目录下生成configc.lua脚本
-* 继续在宏配置选项卡中点击**下载脚本**，并将该脚本复制到GHUB中
-* 自动识别界面**勾选Enable**开启识别
-* 可自行调节识别速率，推荐DXGI截屏速度快、CPU占用低
+- 解压后运行 `pubg.exe`，并将 `resource` 目录放在程序旁边。
+- 在「武器参数」中选择武器，修改倍率或弹道后点击「保存参数」。参数同时写入 `resource/weapon.json` 和 `%TEMP%/weapon.lua`。
+- 在「宏配置」中调整垂直灵敏度，点击「应用设置」，再导出 Lua 脚本并导入 G HUB 的 PUBG 配置。修改配置或武器参数后，重新激活该配置以载入最新参数。
+- 在「自动识别」中勾选「启用识别」。游戏在前台时，按 Tab 识别背包，按 1 / 2 切换枪位，按 Ctrl / Z 切换姿态。
+- 如需 LogiNet，在「宏配置」中填写来源 IPv4 和端口，再启用监听。默认只接收本机 `127.0.0.1` 的数据。局域网设备需填写该设备的 IPv4 地址。
+- 原有弹道以开镜灵敏度 35 为基准，可用垂直灵敏度匹配实际游戏设置。
 
-### 软件界面
+### Windows 构建
 
-<img src="./doc/1.png" alt="11" style="zoom:50%;" />
+在 x64 Visual Studio Developer PowerShell 中，将 `OPENCV_DIR` 环境变量指向 OpenCV Windows SDK 的 `build` 目录，并把 Qt 的 `bin` 放入 PATH。将 `$repo` 设为仓库路径，在单独的构建目录运行以下命令。
 
-<img src="./doc/2.png" alt="2" style="zoom:50%;" />
+```powershell
+qmake -spec win32-msvc (Join-Path $repo 'pubg/pubg.pro') "CONFIG+=release" "CONFIG-=debug_and_release"
+nmake /NOLOGO
+```
 
-<img src="./doc/3.png" alt="2" style="zoom:50%;" />
+qmake 默认链接 OpenCV 4.5.1，可用 `OPENCV_VERSION` 指定 SDK 库名中的版本号。运行时需要 Qt 平台插件和运行库、对应的 OpenCV DLL，以及仓库的 `bin/resource` 目录。
 
 ### 原理
 

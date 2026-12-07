@@ -1,17 +1,14 @@
 #include "recognizeview.h"
 #include "ui_recognizeview.h"
+
+#include "appfiles.h"
+#include "componentlabels.h"
 #include "cvutils.h"
-#include "mainwindow.h"
-#include <QDebug>
-#include <QFile>
-#include <QJsonObject>
-#include <QJsonDocument>
-#include <QJsonParseError>
-#include <QJsonValue>
-#include <QMessageBox>
-#include "utils.h"
 #include "dxgicapture.h"
-#include <windows.h>
+#include "recognizer.h"
+
+#include <QSignalBlocker>
+#include <QStyle>
 
 namespace {
 LRESULT CALLBACK keyboardWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
@@ -73,313 +70,168 @@ void stopKeyboardInput(quintptr handle)
 }
 }
 
-RecognizeView::RecognizeView(QWidget *parent) :
-    QWidget(parent),
-    ui(new Ui::RecognizeView)
+RecognizeView::RecognizeView(QWidget *parent)
+    : QWidget(parent), ui(new Ui::RecognizeView), recognizer(Recognizer::getInstance())
 {
     ui->setupUi(this);
-    this->recog = Recognizer::getInstance();
+    saveTimer.setSingleShot(true);
+    saveTimer.setInterval(300);
 
-    this->loadJson();
-
-    if(!this->recog->init_success) {
-        this->ui->checkBox_enable->setChecked(false);
-        this->ui->checkBox_enable->setDisabled(true);
-        this->ui->checkBox_enable->setText("初始化失败");
-        this->ui->fpsSlider->setDisabled(true);
-        this->ui->resetPoseButton->setDisabled(true);
-        this->ui->inputStatus->setText(tr("识别初始化失败"));
+    QString loadError;
+    settings = AppFiles::readJson(AppFiles::resource(QStringLiteral("recognizer.json")), &loadError);
+    ui->comboBox_capturemode->setCurrentIndex(settings.value("capturemode").toInt() == 1 ? 1 : 0);
+    const auto initError = recognizer->initializationError();
+    if (initError.isEmpty()) {
+        setCaptureMode(ui->comboBox_capturemode->currentIndex());
     } else {
-        connect(this->recog,
-                SIGNAL(updateView(const QImage &, int, int, int, int,
-                                  const QImage &, int, int, int, int,
-                                  int, int)),
-                this,
-                SLOT(updateView(const QImage &, int, int, int, int,
-                                const QImage &, int, int, int, int,
-                                int, int)),
-                Qt::QueuedConnection);
-        connect(this->recog, &Recognizer::inputStatusChanged, this, [this](const QString &status) {
-            if (this->ui->checkBox_enable->isChecked())
-                this->ui->inputStatus->setText(status);
-        }, Qt::QueuedConnection);
-        this->recog->saveLua();
+        ui->inputStatus->setText(tr("识别不可用"));
+        ui->captureFeedback->setText(initError);
+        ui->captureFeedback->show();
+        ui->checkBox_enable->setEnabled(false);
+        ui->fpsSlider->setEnabled(false);
+        ui->comboBox_capturemode->setEnabled(false);
+        ui->resetPoseButton->setEnabled(false);
+        updateView(RecognitionState());
     }
+    ui->fpsSlider->setValue(settings.value("rate").toInt(16));
+    updateRate(ui->fpsSlider->value());
 
+    connect(recognizer, &Recognizer::stateChanged, this, &RecognizeView::updateView, Qt::QueuedConnection);
+    connect(recognizer, &Recognizer::inputStatusChanged, this, [this](const QString &status) {
+        if (ui->checkBox_enable->isChecked())
+            ui->inputStatus->setText(status);
+    }, Qt::QueuedConnection);
+    connect(recognizer, &Recognizer::outputErrorChanged, this, [this](const QString &error) {
+        ui->outputFeedback->setText(tr("写入识别结果失败：%1").arg(error));
+        ui->outputFeedback->setVisible(!error.isEmpty());
+    }, Qt::QueuedConnection);
+
+    if (!loadError.isEmpty()) {
+        ui->captureFeedback->setText(tr("读取截图设置失败：%1").arg(loadError));
+        ui->captureFeedback->show();
+    }
+    recognizer->requestPoseReset();
+
+    connect(&saveTimer, &QTimer::timeout, this, &RecognizeView::saveSettings);
+    connect(ui->checkBox_enable, &QCheckBox::clicked, this, &RecognizeView::toggleRecognition);
+    connect(ui->checkBox_top, &QCheckBox::clicked, this, &RecognizeView::alwaysOnTopChanged);
+    connect(ui->resetPoseButton, &QPushButton::clicked, recognizer, &Recognizer::requestPoseReset);
+    connect(ui->fpsSlider, &QSlider::valueChanged, this, [this](int rate) {
+        updateRate(rate);
+        settingsChanged = true;
+        saveTimer.start();
+    });
+    connect(ui->comboBox_capturemode, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, [this](int index) {
+        setCaptureMode(index);
+        settingsChanged = true;
+        saveTimer.start();
+    });
 }
 
 RecognizeView::~RecognizeView()
 {
-    stopKeyboardInput(this->keyboardWindow);
-    this->recog->stop();
-    this->saveJson();
+    stopKeyboardInput(keyboardWindow);
+    recognizer->stop();
+    saveSettings();
     delete ui;
-    // delete this->recog;
 }
 
-void RecognizeView::loadJson()
+void RecognizeView::saveSettings()
 {
-    QFile file(QApplication::applicationDirPath() + "/resource/recognizer.json");
-    if (file.open(QIODevice::ReadOnly | QIODevice::Text))
-        this->config = QJsonDocument::fromJson(file.readAll()).object();
+    if (!settingsChanged)
+        return;
 
-    this->ui->comboBox_capturemode->setCurrentIndex(this->config.value("capturemode").toInt(0));
-    this->ui->fpsSlider->setValue(this->config.value("rate").toInt(16));
+    settings.insert("rate", ui->fpsSlider->value());
+    settings.insert("capturemode", ui->comboBox_capturemode->currentIndex());
+    const auto error = AppFiles::writeJson(AppFiles::resource(QStringLiteral("recognizer.json")), settings);
+    settingsChanged = !error.isEmpty();
+    const auto message = error.isEmpty() ? captureWarning : tr("保存截图设置失败：%1").arg(error);
+    ui->captureFeedback->setText(message);
+    ui->captureFeedback->setVisible(!message.isEmpty());
 }
 
-void RecognizeView::saveJson()
+void RecognizeView::toggleRecognition(bool enabled)
 {
-    this->config.insert("rate", this->ui->fpsSlider->value());
-    this->config.insert("capturemode", this->ui->comboBox_capturemode->currentIndex());
-
-    QFile file(QApplication::applicationDirPath() + "/resource/recognizer.json");
-    if (file.open(QIODevice::WriteOnly | QIODevice::Text))
-        file.write(QJsonDocument(this->config).toJson());
-}
-
-void RecognizeView::on_checkBox_enable_clicked(bool checked)
-{
-    if (checked) {
-        this->keyboardWindow = reinterpret_cast<quintptr>(startKeyboardInput(this->recog));
-        if (!this->keyboardWindow) {
-            const DWORD error = GetLastError();
-            this->ui->checkBox_enable->setChecked(false);
-            this->ui->inputStatus->setText(tr("无法接收键盘事件，Windows 错误 %1").arg(error));
+    if (enabled) {
+        keyboardWindow = reinterpret_cast<quintptr>(startKeyboardInput(recognizer));
+        if (!keyboardWindow) {
+            const auto error = GetLastError();
+            ui->checkBox_enable->setChecked(false);
+            ui->inputStatus->setText(tr("无法接收键盘事件，Windows 错误 %1").arg(error));
             return;
         }
-        this->ui->inputStatus->setText(tr("等待 PUBG 切到前台"));
-        this->recog->start();
+        ui->inputStatus->setText(tr("等待 PUBG 切到前台"));
+        recognizer->start();
     } else {
-        stopKeyboardInput(this->keyboardWindow);
-        this->keyboardWindow = 0;
-        this->recog->stop();
-        this->ui->inputStatus->setText(tr("自动识别未启用"));
+        stopKeyboardInput(keyboardWindow);
+        keyboardWindow = 0;
+        recognizer->stop();
+        ui->inputStatus->setText(tr("自动识别未启用"));
     }
-    this->ui->comboBox_capturemode->setEnabled(!checked);
+    ui->comboBox_capturemode->setEnabled(!enabled);
 }
 
-void RecognizeView::on_resetPoseButton_clicked()
+void RecognizeView::updateRate(int rate)
 {
-    this->recog->requestPoseReset();
+    ui->label_fps->setText(tr("%1 FPS").arg(rate));
+    recognizer->setFPS(rate);
 }
 
-void RecognizeView::on_fpsSlider_valueChanged(int value)
+void RecognizeView::setCaptureMode(int index)
 {
-    this->ui->label_fps->setText(QString::number(value)+"fps");
-    if(this->recog && this->recog->init_success) {
-        this->recog->setFPS(value);
+    auto *capture = DXGICapture::getInstance();
+    captureWarning.clear();
+    if (index == 0 && !capture->init()) {
+        captureWarning = tr("DXGI 初始化失败，已切换为 GDI 截图。%1").arg(capture->result.simplified());
+        const QSignalBlocker blocker(ui->comboBox_capturemode);
+        ui->comboBox_capturemode->setCurrentIndex(1);
+        index = 1;
     }
-}
-
-void RecognizeView::updateView(const QImage &w1, int w1scope, int w1a1, int w1a2, int w1a4,
-                               const QImage &w2, int w2scope, int w2a1, int w2a2, int w2a4,
-                               int pos, int currentw)
-{
-    this->ui->w1->setPixmap(QPixmap::fromImage(w1));
-    switch(w1scope) {
-        case 0:
-            this->ui->w1scope->setText("无");
-            break;
-        case 1:
-            this->ui->w1scope->setText("红点");
-            break;
-        case 2:
-            this->ui->w1scope->setText("全息");
-            break;
-        case 3:
-            this->ui->w1scope->setText("二倍镜");
-            break;
-        case 4:
-            this->ui->w1scope->setText("三倍镜");
-            break;
-        case 5:
-            this->ui->w1scope->setText("四倍镜");
-            break;
-        case 6:
-            this->ui->w1scope->setText("六倍镜");
-            break;
-    }
-
-    switch (w1a1) {
-        case 0:
-            this->ui->w1a1->setText("无");
-            break;
-        case 1:
-            this->ui->w1a1->setText("补偿器");
-            break;
-        case 2:
-            this->ui->w1a1->setText("消焰器");
-            break;
-        case 3:
-            this->ui->w1a1->setText("消音器");
-            break;
-        case 4:
-            this->ui->w1a1->setText("制退器");
-            break;
-    }
-    switch (w1a2) {
-        case 0:
-            this->ui->w1a2->setText("无");
-            break;
-        case 1:
-            this->ui->w1a2->setText("垂直");
-            break;
-        case 2:
-            this->ui->w1a2->setText("三角");
-            break;
-        case 3:
-            this->ui->w1a2->setText("轻型");
-            break;
-        case 4:
-            this->ui->w1a2->setText("激光");
-            break;
-        case 5:
-            this->ui->w1a2->setText("拇指");
-            break;
-        case 6:
-            this->ui->w1a2->setText("半截");
-            break;
-    }
-    switch (w1a4) {
-        case 0:
-            this->ui->w1a4->setText("无");
-            break;
-        case 1:
-            this->ui->w1a4->setText("枪托");
-            break;
-        case 2:
-            this->ui->w1a4->setText("重型枪托");
-            break;
-    }
-
-
-    this->ui->w2->setPixmap(QPixmap::fromImage(w2));
-    switch(w2scope) {
-        case 0:
-            this->ui->w2scope->setText("无");
-            break;
-        case 1:
-            this->ui->w2scope->setText("红点");
-            break;
-        case 2:
-            this->ui->w2scope->setText("全息");
-            break;
-        case 3:
-            this->ui->w2scope->setText("二倍镜");
-            break;
-        case 4:
-            this->ui->w2scope->setText("三倍镜");
-            break;
-        case 5:
-            this->ui->w2scope->setText("四倍镜");
-            break;
-        case 6:
-            this->ui->w2scope->setText("六倍镜");
-            break;
-    }
-
-    switch (w2a1) {
-        case 0:
-            this->ui->w2a1->setText("无");
-            break;
-        case 1:
-            this->ui->w2a1->setText("补偿器");
-            break;
-        case 2:
-            this->ui->w2a1->setText("消焰器");
-            break;
-        case 3:
-            this->ui->w2a1->setText("消音器");
-            break;
-        case 4:
-            this->ui->w2a1->setText("制退器");
-            break;
-    }
-    switch (w2a2) {
-        case 0:
-            this->ui->w2a2->setText("无");
-            break;
-        case 1:
-            this->ui->w2a2->setText("垂直");
-            break;
-        case 2:
-            this->ui->w2a2->setText("三角");
-            break;
-        case 3:
-            this->ui->w2a2->setText("轻型");
-            break;
-        case 4:
-            this->ui->w2a2->setText("激光");
-            break;
-        case 5:
-            this->ui->w2a2->setText("拇指");
-            break;
-        case 6:
-            this->ui->w2a2->setText("半截");
-            break;
-    }
-    switch (w2a4) {
-        case 0:
-            this->ui->w2a4->setText("无");
-            break;
-        case 1:
-            this->ui->w2a4->setText("枪托");
-            break;
-        case 2:
-            this->ui->w2a4->setText("重型枪托");
-            break;
-    }
-
-
-    switch (pos) {
-        case 0:
-            this->ui->pos->setText("未知");
-            break;
-        case 1:
-            this->ui->pos->setText("蹲");
-            break;
-        case 2:
-            this->ui->pos->setText("站");
-            break;
-        case 3:
-            this->ui->pos->setText("趴");
-            break;
-    }
-
-    this->ui->currentw->setText(QString::number(currentw) + "号");
-}
-
-
-void RecognizeView::on_checkBox_top_clicked(bool checked)
-{
-    if(MainWindow::win) {
-        if(checked) {
-            MainWindow::win->setWindowFlag(Qt::WindowStaysOnTopHint, true);
-            MainWindow::win->show();
-        } else {
-            MainWindow::win->setWindowFlag(Qt::WindowStaysOnTopHint, false);
-            MainWindow::win->show();
-        }
-    }
-}
-
-
-void RecognizeView::on_comboBox_capturemode_currentIndexChanged(int index)
-{
+    if (index == 1)
+        capture->deinit();
     CVUtils::screenshot_mode = index;
-    if (index == 0) {
-        if(!DXGICapture::getInstance()->success && !DXGICapture::getInstance()->init()) {
-            QMessageBox msg;
-            msg.setText(QString("DXGI初始化失败！\n" + DXGICapture::getInstance()->result));
-            msg.setDefaultButton(QMessageBox::Ok);
-            msg.exec();
+    ui->fpsSlider->setRange(1, index == 0 ? 60 : 30);
+    ui->captureFeedback->setText(captureWarning);
+    ui->captureFeedback->setVisible(!captureWarning.isEmpty());
+}
+
+void RecognizeView::updateView(const RecognitionState &state)
+{
+    struct SlotWidgets {
+        QFrame *card;
+        QLabel *active;
+        QLabel *preview;
+        QLabel *scope;
+        QLabel *muzzle;
+        QLabel *grip;
+        QLabel *stock;
+    };
+    const SlotWidgets fields[] = {
+        {ui->slot1, ui->slotActive1, ui->w1, ui->w1scope, ui->w1a1, ui->w1a2, ui->w1a4},
+        {ui->slot2, ui->slotActive2, ui->w2, ui->w2scope, ui->w2a1, ui->w2a2, ui->w2a4}
+    };
+
+    for (int index = 0; index < 2; ++index) {
+        const auto &slot = state.weapons[index];
+        const auto &view = fields[index];
+        const bool active = index + 1 == state.activeSlot;
+        if (view.card->property("active") != active) {
+            view.card->setProperty("active", active);
+            view.card->style()->unpolish(view.card);
+            view.card->style()->polish(view.card);
+            view.card->update();
         }
-    } else {
-        DXGICapture::getInstance()->deinit();
+        view.active->setVisible(active);
+        const bool identified = slot.weapon != QStringLiteral("none");
+        view.preview->setText(identified ? slot.weapon.toUpper() : tr("等待识别"));
+        view.preview->setAccessibleName(view.preview->text());
+        view.scope->setText(identified ? componentLabel(Component::Scope, slot.scope) : QStringLiteral("—"));
+        view.muzzle->setText(identified ? componentLabel(Component::Muzzle, slot.muzzle) : QStringLiteral("—"));
+        view.grip->setText(identified ? componentLabel(Component::Grip, slot.grip) : QStringLiteral("—"));
+        view.stock->setText(identified ? componentLabel(Component::Stock, slot.stock) : QStringLiteral("—"));
     }
-    if(!index) {
-        this->ui->fpsSlider->setRange(1, 60);
-    } else {
-        this->ui->fpsSlider->setRange(1, 30);
-    }
+
+    ui->pos->setText(componentLabel(Component::Pose, state.pose));
+    ui->currentw->setText(tr("%1 号").arg(state.activeSlot));
 }

@@ -1,7 +1,7 @@
 configc_path = "%1"
 rec_path = "%2"
 weapon_path = "%3"
-weapons = {}
+weapons = weapons or {}
 
 function round(n)
     return math.floor(n+0.5)
@@ -32,36 +32,56 @@ function parse_bullets(t, count)
     return t2
 end
 
-function parse_weapons()
+local function parse_weapons()
+    local previous = weapons
     weapons = {}
-    dofile(weapon_path)
-    for _, w in pairs(weapons) do
-        w.ballistic = parse_bullets(w.ballistic, w.max)
+    local ok, err = pcall(function()
+        dofile(weapon_path)
+        for _, weapon in pairs(weapons) do
+            weapon.ballistic = parse_bullets(weapon.ballistic, weapon.max)
+        end
+    end)
+    if not ok then
+        weapons = previous
+        error(err)
     end
 end
 
-function reloadconfig(vars)
-    OutputLogMessage("reloadconfig\n")
-    dofile(configc_path)
-    bindkeys(config,vars)    
+function reloadconfig()
+    local nextConfig, nextVars = {}, {}
+    local ok, err = pcall(function()
+        dofile(configc_path)
+        bindkeys(nextConfig, nextVars)
+    end)
+    if ok then
+        config, vars = nextConfig, nextVars
+    else
+        OutputLogMessage("Configuration reload failed: %s\n", tostring(err))
+    end
+end
+
+local function read_recognition(vars)
+    if not pcall(dofile, rec_path) then
+        return false
+    end
+    vars.weapon = rweapon
+    vars.pose = rpose
+    vars.scope = rscope
+    vars.a1 = ra1
+    vars.a2 = ra2
+    vars.a4 = ra4
+    return true
 end
 
 function leftbutton(vars)
-    if vars.autorecognize then
-        dofile(rec_path)
-        vars.weapon = rweapon
-        vars.pose = rpose
-        vars.scope = rscope
-        vars.a1 = ra1
-        vars.a2 = ra2
-        vars.a4 = ra4
+    vars.left = true
+    if vars.autorecognize and not read_recognition(vars) then
+        return
     end
 
-    vars.left = true
     vars.start_time = GetRunningTime()
     vars.current_time = vars.start_time
-
-    if ads(vars) and vars["weapon"] ~= "none" and vars["pose"] > 0 then
+    if ads(vars) and weapons[vars.weapon] and vars.pose > 0 then
         shooting(vars)
     end
 end
@@ -76,13 +96,7 @@ end
 
 function rightbutton_release(vars)
     if vars.autorecognize then
-        dofile(rec_path)
-        vars.weapon = rweapon
-        vars.pose = rpose
-        vars.scope = rscope
-        vars.a1 = ra1
-        vars.a2 = ra2
-        vars.a4 = ra4
+        read_recognition(vars)
     end
     vars.right = false
 end
@@ -102,12 +116,18 @@ function shooting(vars)
     until not IsMouseButtonPressed(1)
 end
 
+local function multiplier(values, index)
+    return values and tonumber(values[index]) or 1
+end
+
 function get_realY(vars, y)
     local weapon = weapons[vars.weapon]
-    --lua index starts from 1, but pose ignores index 0
-    local realy = y * weapon.scope_sensitive[vars.scope+1] * weapon.pose_sensitive[vars.pose] * weapon.a1_sensitive[vars.a1+1] * weapon.a2_sensitive[vars.a2+1] * weapon.a4_sensitive[vars.a4+1]
-    realy = realy / vars.y_sensitive
-    return round(realy)
+    local realy = y * multiplier(weapon.scope_sensitive, vars.scope + 1)
+                    * multiplier(weapon.pose_sensitive, vars.pose)
+                    * multiplier(weapon.a1_sensitive, vars.a1 + 1)
+                    * multiplier(weapon.a2_sensitive, vars.a2 + 1)
+                    * multiplier(weapon.a4_sensitive, vars.a4 + 1)
+    return round(realy / vars.y_sensitive)
 end
 
 function dorecoil(vars)
@@ -127,27 +147,32 @@ function dorecoil(vars)
         movex = vars.xbase
     end
     if vars.autorecognize then
-        dofile(rec_path)
+        if not pcall(dofile, rec_path) or rweapon ~= vars.weapon then
+            return false
+        end
         if rpose > 0 then
-            vars.pose=rpose
+            vars.pose = rpose
         end
     end
 
     local weapon = weapons[vars.weapon]
-    local step = math.ceil(((vars.current_time - vars.start_time == 0 and {1} or {vars.current_time - vars.start_time})[1]) / weapon.speed)
+    if not weapon or weapon.speed <= 0 then
+        return false
+    end
 
-    if step > weapon.max then
+    local elapsed = vars.current_time - vars.start_time
+    local step = math.ceil(math.max(1, elapsed) / weapon.speed)
+    if step > weapon.max or not weapon.ballistic[step] then
         if vars.debug then
-            OutputLogMessage("Finished \n")
-            PressAndReleaseMouseButton(1)
+            OutputLogMessage("Finished\n")
         end
         return false
     end
 
-    movey = round((vars.current_time - vars.start_time) / (weapon.speed * step) * weapon.ballistic[step]) - vars.ycounter
-    realy = get_realY(vars, movey)
+    movey = round(elapsed / (weapon.speed * step) * weapon.ballistic[step]) - vars.ycounter
+    local realy = get_realY(vars, movey)
 
-    if vars.autorecognize and step>3 then
+    if vars.autorecognize and step > 3 then
         realy = realy + ry
         movex = rx + movex
     end
@@ -206,7 +231,7 @@ function bindkeys(config,vars)
     vars["a4"]=1
     vars["pose"]=1
     vars["scope_sensitive"]=%6
-    vars["y_sensitive"]=%7
+    vars["y_sensitive"]=math.max(0.01, math.min(%7, 2))
     vars["debug"]=%8
     vars["xbase"]=%9
     parse_weapons()
